@@ -39,7 +39,6 @@ class LaporanAuditController extends Controller
     {
         $filters = $request->resolvedFilters();
         $mode    = strtolower((string) $request->input('mode', 'financial_csv'));
-        $payload = $this->service->buildFullPayload($filters);
         $actorId = Auth::guard('superadmin')->id() ?? Auth::id();
 
         AuditLog::record(
@@ -57,8 +56,8 @@ class LaporanAuditController extends Controller
             $actorId
         );
 
-        // Mode 1: Tampilan Cetak Formal / Save PDF Eksekutif
         if ($mode === 'print') {
+            $payload   = $this->service->buildFullPayload($filters);
             $printView = view()->exists('superadmin.07-laporan.partials.print-report')
                 ? 'superadmin.07-laporan.partials.print-report'
                 : 'superadmin.07-laporan.print-report';
@@ -66,12 +65,11 @@ class LaporanAuditController extends Controller
             return view($printView, $payload);
         }
 
-        // Mode 2: CSV Forensic Audit Trail
         if ($mode === 'audit_csv') {
-            $logs     = AuditLog::with('user:id,name')->filter($filters)->orderByDesc('created_at')->get();
+            $query    = AuditLog::with('user:id,name')->filter($filters)->orderByDesc('created_at');
             $filename = 'forensic-audit-trail-autobarito-' . now(LaporanAuditService::TZ)->format('Y-m-d-His') . '.csv';
 
-            return response()->streamDownload(function () use ($logs) {
+            return response()->streamDownload(function () use ($query) {
                 $out = fopen('php://output', 'w');
                 fwrite($out, "\xEF\xBB\xBF");
                 fputcsv($out, [
@@ -88,7 +86,7 @@ class LaporanAuditController extends Controller
                     'IP Address',
                 ]);
 
-                foreach ($logs as $log) {
+                foreach ($query->cursor() as $log) {
                     fputcsv($out, [
                         $log->id,
                         optional($log->created_at)->timezone(LaporanAuditService::TZ)->format('Y-m-d H:i:s'),
@@ -107,11 +105,10 @@ class LaporanAuditController extends Controller
             }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
         }
 
-        // Mode 3 (Default): CSV Rekapitulasi Keuangan Sah
-        $rows     = $payload['paidTransactions'];
+        $cursor   = $this->service->cursorPaidTransactions($filters);
         $filename = 'laporan-keuangan-autobarito-' . now(LaporanAuditService::TZ)->format('Y-m-d-His') . '.csv';
 
-        return response()->streamDownload(function () use ($rows) {
+        return response()->streamDownload(function () use ($cursor) {
             $out = fopen('php://output', 'w');
             fwrite($out, "\xEF\xBB\xBF");
             fputcsv($out, [
@@ -129,7 +126,7 @@ class LaporanAuditController extends Controller
                 'Diverifikasi Oleh',
             ]);
 
-            foreach ($rows as $trx) {
+            foreach ($cursor as $trx) {
                 fputcsv($out, [
                     $trx->invoice_number ?? '-',
                     $trx->booking->booking_code ?? '-',

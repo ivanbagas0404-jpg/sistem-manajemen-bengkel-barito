@@ -41,14 +41,21 @@ class User extends Authenticatable
         return $this->hasMany(Transaksi::class);
     }
 
+    public function serviceReviews(): HasMany
+    {
+        return $this->hasMany(ServiceReview::class, 'user_id');
+    }
+
+    public function sosReports(): HasMany
+    {
+        return $this->hasMany(SosReport::class, 'user_id');
+    }
+
     public function auditLogs(): HasMany
     {
         return $this->hasMany(AuditLog::class, 'user_id');
     }
 
-    /**
-     * Alias kompatibilitas untuk kode lama yang membaca atau menulis $user->phone_number.
-     */
     public function getPhoneNumberAttribute(): ?string
     {
         return $this->attributes['phone'] ?? null;
@@ -59,12 +66,9 @@ class User extends Authenticatable
         $this->attributes['phone'] = $value;
     }
 
-    /**
-     * Inisial 2 huruf dinamis dari nama user (Contoh: "Budi Pratama" -> "BP")
-     */
     public function getInitialsAttribute(): string
     {
-        $words = preg_split('/\s+/', trim((string) $this->name)) ?: [];
+        $words    = preg_split('/\s+/', trim((string) $this->name)) ?: [];
         $initials = '';
 
         foreach (array_slice($words, 0, 2) as $word) {
@@ -76,23 +80,17 @@ class User extends Authenticatable
         return $initials !== '' ? $initials : 'PL';
     }
 
-    /**
-     * ID Member unik pelanggan (Contoh: "#ABG-0001")
-     */
     public function getMemberCodeAttribute(): string
     {
         return '#ABG-' . str_pad((string) $this->id, 4, '0', STR_PAD_LEFT);
     }
 
-    /**
-     * Label status akun berdasarkan role
-     */
     public function getRoleBadgeLabelAttribute(): string
     {
         return match (strtolower(trim((string) $this->role))) {
             'superadmin', 'super_admin', 'owner' => 'Super Admin Bengkel',
-            'kasir' => 'Kasir & Frontdesk',
-            default => 'Pelanggan Terdaftar',
+            'kasir'                              => 'Kasir & Frontdesk',
+            default                              => 'Pelanggan Terdaftar',
         };
     }
 
@@ -119,5 +117,10 @@ class User extends Authenticatable
             'customer'   => $query->whereNotIn('role', ['superadmin', 'super_admin', 'owner', 'kasir']),
             default      => $query,
         };
+    }
+
+    public function scopeActive(Builder $query): Builder
+    {
+        return $query->where('is_active', true);
     }
 }

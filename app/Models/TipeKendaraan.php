@@ -29,17 +29,11 @@ class TipeKendaraan extends Model
         return $this->hasMany(Layanan::class, 'tipe_kendaraan_id');
     }
 
-    /**
-     * Kode ringkas jumlah roda (contoh: R2, R4, R6).
-     */
     public function getWheelCodeAttribute(): string
     {
         return 'R' . max(2, (int) $this->jumlah_roda);
     }
 
-    /**
-     * Label informatif jumlah roda untuk tampilan UI SuperAdmin, Kasir & Pelanggan.
-     */
     public function getWheelLabelAttribute(): string
     {
         return match ((int) $this->jumlah_roda) {

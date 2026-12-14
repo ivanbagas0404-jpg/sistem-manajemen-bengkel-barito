@@ -4,9 +4,11 @@ namespace App\Http\Controllers\Customer;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Support\WorkshopPresenter;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
@@ -15,13 +17,12 @@ use Illuminate\View\View;
 
 class AccountProfileController extends Controller
 {
-    /**
-     * Ambil instance Eloquent App\Models\User yang sedang login
-     */
     private function currentUser(): User
     {
+        $id = Auth::guard('customer')->id() ?? Auth::id();
+
         /** @var User $user */
-        $user = User::query()->findOrFail((int) Auth::id());
+        $user = User::query()->findOrFail((int) $id);
 
         return $user;
     }
@@ -30,23 +31,33 @@ class AccountProfileController extends Controller
     {
         $user = $this->currentUser();
 
-        $totalKendaraan = 0;
-        if (Schema::hasTable('kendaraans')) {
+        $kendaraanOwnerCol = Cache::rememberForever('schema_kendaraans_owner_col_v1', function () {
+            if (!Schema::hasTable('kendaraans')) {
+                return null;
+            }
             if (Schema::hasColumn('kendaraans', 'user_id')) {
-                $totalKendaraan = $user->kendaraans()->count();
-            } elseif (Schema::hasColumn('kendaraans', 'customer_id')) {
-                $totalKendaraan = DB::table('kendaraans')->where('customer_id', $user->id)->count();
+                return 'user_id';
             }
-        }
+            return Schema::hasColumn('kendaraans', 'customer_id') ? 'customer_id' : null;
+        });
 
-        $totalBooking = 0;
-        if (Schema::hasTable('bookings')) {
-            if (Schema::hasColumn('bookings', 'user_id')) {
-                $totalBooking = $user->bookings()->count();
-            } elseif (Schema::hasColumn('bookings', 'customer_id')) {
-                $totalBooking = DB::table('bookings')->where('customer_id', $user->id)->count();
+        $totalKendaraan = $kendaraanOwnerCol === 'user_id'
+            ? $user->kendaraans()->count()
+            : ($kendaraanOwnerCol === 'customer_id' ? DB::table('kendaraans')->where('customer_id', $user->id)->count() : 0);
+
+        $bookingOwnerCol = Cache::rememberForever('schema_bookings_owner_col_v1', function () {
+            if (!Schema::hasTable('bookings')) {
+                return null;
             }
-        }
+            if (Schema::hasColumn('bookings', 'user_id')) {
+                return 'user_id';
+            }
+            return Schema::hasColumn('bookings', 'customer_id') ? 'customer_id' : null;
+        });
+
+        $totalBooking = $bookingOwnerCol === 'user_id'
+            ? $user->bookings()->count()
+            : ($bookingOwnerCol === 'customer_id' ? DB::table('bookings')->where('customer_id', $user->id)->count() : 0);
 
         return view('customer.profil.account', [
             'user'           => $user,
@@ -77,12 +88,16 @@ class AccountProfileController extends Controller
         ]);
 
         $updateData = [
-            'name'  => trim($validated['name']),
-            'email' => strtolower(trim($validated['email'])),
+            'name'  => trim((string) $validated['name']),
+            'email' => strtolower(trim((string) $validated['email'])),
         ];
 
-        if (Schema::hasColumn('users', 'phone')) {
-            $updateData['phone'] = preg_replace('/[^0-9+]/', '', $validated['phone']);
+        $hasPhoneCol = Cache::rememberForever('schema_users_has_phone_v1', fn () => Schema::hasColumn('users', 'phone'));
+        if ($hasPhoneCol) {
+            $normalizedPhone     = WorkshopPresenter::formatWhatsappNumber($validated['phone']);
+            $updateData['phone'] = $normalizedPhone !== ''
+                ? $normalizedPhone
+                : preg_replace('/[^0-9]/', '', (string) $validated['phone']);
         }
 
         $user->update($updateData);

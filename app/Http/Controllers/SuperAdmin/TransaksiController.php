@@ -35,7 +35,7 @@ class TransaksiController extends Controller
             return response()->json($this->service->buildLiveTelemetry($filters));
         }
 
-        $payload = $this->service->getPagePayload($filters);
+        $payload              = $this->service->getPagePayload($filters);
         $payload['inspectId'] = $request->integer('inspect') ?: null;
 
         return view('superadmin.06-transaksi.index', $payload);
@@ -139,31 +139,32 @@ class TransaksiController extends Controller
             'date_to',
         ]);
 
-        $rows = Transaksi::with([
+        $query = Transaksi::with([
                 'booking:id,booking_code,user_id,kendaraan_id,total_price',
                 'booking.vehicle:id,plate_number,vehicle_name',
                 'booking.user:id,name',
                 'verifier:id,name',
             ])
             ->filter($filters)
-            ->orderByDesc('created_at')
-            ->get();
+            ->orderByDesc('created_at');
 
-        $actorId = Auth::guard('superadmin')->id() ?? Auth::id();
+        $totalRows = (clone $query)->count();
+        $actorId   = Auth::guard('superadmin')->id() ?? Auth::id();
+
         AuditLog::record(
             'EXPORT_LEDGER_TRANSAKSI',
             'Transaksi',
             null,
             'CSV-LEDGER',
             null,
-            ['total_rows' => $rows->count(), 'filters' => array_filter($filters)],
-            'SuperAdmin mengekspor CSV ledger transaksi (' . $rows->count() . ' baris)',
+            ['total_rows' => $totalRows, 'filters' => array_filter($filters)],
+            'SuperAdmin mengekspor CSV ledger transaksi (' . $totalRows . ' baris)',
             $actorId
         );
 
         $filename = 'ledger-transaksi-autobarito-' . now(TransaksiCommandService::TZ)->format('Y-m-d-His') . '.csv';
 
-        return response()->streamDownload(function () use ($rows) {
+        return response()->streamDownload(function () use ($query) {
             $out = fopen('php://output', 'w');
             fwrite($out, "\xEF\xBB\xBF");
             fputcsv($out, [
@@ -184,7 +185,7 @@ class TransaksiController extends Controller
                 'Diverifikasi Oleh',
             ]);
 
-            foreach ($rows as $trx) {
+            foreach ($query->cursor() as $trx) {
                 fputcsv($out, [
                     $trx->invoice_number ?? '-',
                     $trx->booking->booking_code ?? '-',

@@ -11,47 +11,43 @@ class EnsureKasirRole
 {
     public function handle(Request $request, Closure $next): Response
     {
-        // Jalur 1: Operator Kasir aktif langsung melalui guard 'kasir'
+        $hasValidKasir = false;
+
         if (Auth::guard('kasir')->check()) {
-            Auth::shouldUse('kasir');
-
             $user = Auth::guard('kasir')->user();
-            $role = trim(strtolower((string) ($user->role ?? 'customer')));
+            $role = strtolower(trim((string) ($user->role ?? 'customer')));
+            $isActive = !isset($user->is_active) || (bool) $user->is_active;
 
-            if (isset($user->is_active) && !$user->is_active) {
+            if ($isActive && in_array($role, ['kasir', 'superadmin', 'super_admin', 'owner'], true)) {
+                Auth::shouldUse('kasir');
+                $hasValidKasir = true;
+            } else {
                 Auth::guard('kasir')->logout();
-
-                if ($request->expectsJson() || $request->ajax()) {
-                    return response()->json(['message' => 'Akun Kasir Anda telah dinonaktifkan oleh Super Admin.'], 403);
-                }
-                return redirect()->route('login')->withErrors([
-                    'email' => 'Akun Kasir Anda telah dinonaktifkan oleh Super Admin.',
-                ]);
             }
-
-            if (!in_array($role, ['kasir', 'superadmin', 'super_admin', 'owner'], true)) {
-                Auth::guard('kasir')->logout();
-
-                if ($request->expectsJson() || $request->ajax()) {
-                    return response()->json(['message' => 'Akses ditolak. Khusus operator Kasir.'], 403);
-                }
-                return redirect()->route('login')
-                    ->with('info', 'Silakan login menggunakan akun Kasir untuk mengakses halaman operasional Kasir.');
-            }
-
-            return $next($request);
         }
 
-        // Jalur 2: SuperAdmin Supervision Bridge (akses langsung dari Central Command tanpa login ulang)
+        if ($hasValidKasir) {
+            $response = $next($request);
+            $response->headers->set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+            $response->headers->set('Pragma', 'no-cache');
+
+            return $response;
+        }
+
         if (Auth::guard('superadmin')->check()) {
             $saUser = Auth::guard('superadmin')->user();
-            $saRole = trim(strtolower((string) ($saUser->role ?? '')));
+            $saRole = strtolower(trim((string) ($saUser->role ?? '')));
+            $saActive = !isset($saUser->is_active) || (bool) $saUser->is_active;
 
-            if ((!isset($saUser->is_active) || $saUser->is_active) && in_array($saRole, ['superadmin', 'super_admin', 'owner'], true)) {
+            if ($saActive && in_array($saRole, ['superadmin', 'super_admin', 'owner'], true)) {
                 Auth::shouldUse('superadmin');
                 $request->attributes->set('superadmin_supervision', true);
 
-                return $next($request);
+                $response = $next($request);
+                $response->headers->set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+                $response->headers->set('Pragma', 'no-cache');
+
+                return $response;
             }
         }
 
@@ -59,6 +55,7 @@ class EnsureKasirRole
             return response()->json(['message' => 'Sesi Kasir tidak aktif.'], 401);
         }
 
-        return redirect()->route('login');
+        return redirect()->route('login')
+            ->with('info', 'Silakan login menggunakan akun Kasir untuk mengakses halaman operasional Kasir.');
     }
 }

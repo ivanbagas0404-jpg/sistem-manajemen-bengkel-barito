@@ -11,6 +11,16 @@
     <link rel="apple-touch-icon" href="{{ asset('images/Logo Bengkel.png') }}">
 
     @include('layouts.partials.superadmin.styles')
+    <style>
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+                scroll-behavior: auto !important;
+            }
+        }
+    </style>
     @stack('styles')
 </head>
 <body class="text-slate-900 antialiased selection:bg-amber-400 selection:text-slate-950 pb-16 lg:pb-0">
@@ -28,29 +38,30 @@
 
         {{-- Flash Alert --}}
         @if (session('success') || session('error') || $errors->any())
-            <div class="px-4 lg:px-8 pt-4 max-w-[1640px] w-full mx-auto">
+            <div class="px-4 lg:px-8 pt-4 max-w-[1640px] w-full mx-auto space-y-2">
                 @if (session('success'))
-                    <div class="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-bold flex items-center justify-between shadow-xs">
+                    <div role="status" class="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-950 text-xs md:text-sm font-bold flex items-center justify-between shadow-xs">
                         <span class="flex items-center gap-2">
                             <span class="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
                             {{ session('success') }}
                         </span>
-                        <button type="button" onclick="this.parentElement.remove()" class="text-emerald-700 hover:text-emerald-950 font-black ml-3 cursor-pointer">✕</button>
+                        <button type="button" onclick="this.parentElement.remove()" aria-label="Tutup Notifikasi" class="min-w-[32px] min-h-[32px] text-emerald-800 hover:text-emerald-950 font-black ml-3 cursor-pointer">✕</button>
                     </div>
                 @endif
                 @if (session('error'))
-                    <div class="p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-center justify-between shadow-xs">
+                    <div role="alert" class="p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-950 text-xs md:text-sm font-bold flex items-center justify-between shadow-xs">
                         <span>{{ session('error') }}</span>
-                        <button type="button" onclick="this.parentElement.remove()" class="text-rose-700 hover:text-rose-950 font-black ml-3 cursor-pointer">✕</button>
+                        <button type="button" onclick="this.parentElement.remove()" aria-label="Tutup Peringatan" class="min-w-[32px] min-h-[32px] text-rose-800 hover:text-rose-950 font-black ml-3 cursor-pointer">✕</button>
                     </div>
                 @endif
                 @if ($errors->any())
-                    <div class="p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold shadow-xs">
+                    <div role="alert" class="p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-950 text-xs md:text-sm font-bold flex items-start justify-between gap-3 shadow-xs">
                         <ul class="list-disc pl-4 space-y-0.5">
                             @foreach ($errors->all() as $err)
                                 <li>{{ $err }}</li>
                             @endforeach
                         </ul>
+                        <button type="button" onclick="this.parentElement.remove()" aria-label="Tutup Daftar Error" class="min-w-[32px] min-h-[32px] text-rose-800 hover:text-rose-950 font-black shrink-0 cursor-pointer">✕</button>
                     </div>
                 @endif
             </div>

@@ -33,7 +33,7 @@ class EnsureCustomerRole
             ]);
         }
 
-        $role = trim(strtolower((string) ($user->role ?? 'customer')));
+        $role = strtolower(trim((string) ($user->role ?: 'customer')));
 
         if (in_array($role, ['superadmin', 'super_admin', 'owner', 'kasir'], true)) {
             Auth::guard('customer')->logout();
@@ -45,6 +45,10 @@ class EnsureCustomerRole
                 ->with('info', 'Silakan login menggunakan akun Pelanggan untuk mengakses Portal Pelanggan.');
         }
 
-        return $next($request);
+        $response = $next($request);
+        $response->headers->set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+        $response->headers->set('Pragma', 'no-cache');
+
+        return $response;
     }
 }

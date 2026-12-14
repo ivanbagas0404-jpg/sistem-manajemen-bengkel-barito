@@ -65,7 +65,7 @@
 
 @php
     $quotaToday        = $todayQuota ?? \App\Services\DailyQuotaService::getQuotaForDate(now('Asia/Jakarta')->toDateString());
-    $workshopStatus    = $workshopStatus ?? \App\Http\Controllers\SuperAdmin\MonitoringController::evaluateOperatingStatus();
+    $wsStatus          = $workshopStatus ?? \App\Http\Controllers\SuperAdmin\MonitoringController::evaluateOperatingStatus();
     $unratedTicket     = $unratedBooking ?? null;
     $quickReviewAction = $unratedTicket ? route('customer.booking.review', ['kode' => $unratedTicket->booking_code]) : '#';
 @endphp
@@ -79,7 +79,7 @@
                 <div class="flex items-center gap-3">
                     <span class="w-3 h-3 rounded-full bg-emerald-400 status-beacon shrink-0"></span>
                     <span class="font-extrabold uppercase tracking-wider text-emerald-300">AUTO BARITO VIP TELEMETRY</span>
-                    <span class="hidden md:inline text-slate-200">• Terhubung Langsung dengan Meja Kasir & Pit Mekanik</span>
+                    <span class="hidden md:inline text-slate-200">• Terhubung Langsung dengan Meja Kasir &amp; Pit Mekanik</span>
                 </div>
                 <span id="customerSyncHeartbeatLabel" class="font-mono text-xs sm:text-sm font-bold text-cyan-300">
                     ● SINKRONISASI AKTIF
@@ -197,7 +197,7 @@
     const CUSTOMER_STATUS_URL     = @json(route('workshop.status.live'));
     const CUSTOMER_CSRF           = @json(csrf_token());
     const CUSTOMER_TODAY_QUOTA    = @json($quotaToday);
-    let CUSTOMER_WORKSHOP_STATUS  = @json($workshopStatus);
+    let CUSTOMER_WORKSHOP_STATUS  = @json($wsStatus);
     const ORIGINAL_CUSTOMER_TITLE = document.title;
 
     let lastCustomerSignature = null;
@@ -496,7 +496,6 @@
             const partialHtml = await res.text();
             const trimmed = partialHtml.trim();
 
-            // Cegah injeksi dokumen HTML penuh ke dalam wrapper partial
             if (!trimmed || /^\s*<!doctype/i.test(trimmed) || /^\s*<html/i.test(trimmed)) {
                 return;
             }

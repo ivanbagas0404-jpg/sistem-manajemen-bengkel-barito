@@ -2,7 +2,9 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class BookingItem extends Model
 {
@@ -11,16 +13,18 @@ class BookingItem extends Model
     protected $guarded = ['id'];
 
     protected $casts = [
+        'booking_id'   => 'integer',
+        'layanan_id'   => 'integer',
         'agreed_price' => 'integer',
         'responded_at' => 'datetime',
     ];
 
-    public function booking()
+    public function booking(): BelongsTo
     {
         return $this->belongsTo(Booking::class, 'booking_id');
     }
 
-    public function layanan()
+    public function layanan(): BelongsTo
     {
         return $this->belongsTo(Layanan::class, 'layanan_id');
     }
@@ -44,5 +48,15 @@ class BookingItem extends Model
     {
         $raw = (string) ($this->mechanic_note ?? '');
         return trim((string) preg_replace('/^\[(DARURAT|OPSIONAL|SPK_AWAL|DIAGNOSA_AWAL|SPK_SCAN)\]\s*/i', '', $raw));
+    }
+
+    public function scopeApproved(Builder $query): Builder
+    {
+        return $query->where('approval_status', 'approved');
+    }
+
+    public function scopePending(Builder $query): Builder
+    {
+        return $query->where('approval_status', 'pending');
     }
 }

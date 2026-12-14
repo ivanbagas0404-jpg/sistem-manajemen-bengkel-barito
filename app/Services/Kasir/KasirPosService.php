@@ -109,7 +109,6 @@ class KasirPosService
             'transaksi',
         ];
 
-        // Jalur cepat: exact match booking_code (memanfaatkan unique index)
         $booking = Booking::with($relations)
             ->where('booking_code', $keyword)
             ->first();
@@ -336,7 +335,8 @@ class KasirPosService
             $lockedBooking->recalculateTotals();
             $this->syncUnpaidTransactionTotal($lockedBooking);
 
-            if ($lockedBooking->pendingPartItems()->count() === 0 && $lockedBooking->status === 'waiting_approval') {
+            $remainingPending = $lockedBooking->items()->where('approval_status', 'pending')->count();
+            if ($remainingPending === 0 && $lockedBooking->status === 'waiting_approval') {
                 $lockedBooking->status = 'processing';
                 $lockedBooking->save();
             }
@@ -378,7 +378,8 @@ class KasirPosService
             $lockedBooking->recalculateTotals();
             $this->syncUnpaidTransactionTotal($lockedBooking);
 
-            if ($lockedBooking->pendingPartItems()->count() === 0 && $lockedBooking->status === 'waiting_approval') {
+            $remainingPending = $lockedBooking->items()->where('approval_status', 'pending')->count();
+            if ($remainingPending === 0 && $lockedBooking->status === 'waiting_approval') {
                 $lockedBooking->status = 'processing';
                 $lockedBooking->save();
             }

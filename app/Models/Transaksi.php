@@ -33,10 +33,23 @@ class Transaksi extends Model
      * Financial Integrity Guard:
      * 1. Mencegah transaksi bernominal Rp 0 disahkan sebagai 'paid'.
      * 2. Mencegah akun dengan role 'customer' tercatat sebagai verifikator pembayaran.
+     * 3. Melindungi nominal transaksi yang sudah lunas & terkunci dari modifikasi tanpa pembukaan kunci SuperAdmin.
      */
     protected static function booted(): void
     {
         static::saving(function (Transaksi $trx) {
+            if ($trx->exists) {
+                $wasLocked = (bool) $trx->getOriginal('is_locked');
+                $wasPaid   = strtolower((string) $trx->getOriginal('payment_status')) === 'paid';
+                $stillLocked = array_key_exists('is_locked', $trx->attributes)
+                    ? (bool) $trx->attributes['is_locked']
+                    : $wasLocked;
+
+                if ($wasLocked && $wasPaid && $stillLocked && $trx->isDirty(['subtotal', 'tax_amount', 'total_amount', 'total_price'])) {
+                    throw new InvalidArgumentException('Transaksi sudah berstatus LUNAS dan terkunci audit. Buka kunci terlebih dahulu melalui SuperAdmin.');
+                }
+            }
+
             if ($trx->isDirty('payment_status') && strtolower((string) $trx->payment_status) === 'paid') {
                 $nominal = (int) (
                     $trx->total_amount
@@ -47,7 +60,6 @@ class Transaksi extends Model
                     throw new InvalidArgumentException('Transaksi dengan nominal Rp 0 tidak dapat disahkan sebagai LUNAS (paid).');
                 }
 
-                // Pastikan transaksi yang disahkan lunas otomatis terkunci kecuali eksplisit dibuka SuperAdmin
                 if (!array_key_exists('is_locked', $trx->attributes) || $trx->attributes['is_locked'] === null) {
                     $trx->is_locked = true;
                 }
@@ -82,9 +94,6 @@ class Transaksi extends Model
         return $this->belongsTo(User::class, 'unlocked_by');
     }
 
-    /**
-     * Status pembayaran efektif (mengakomodasi transaksi lama yang memiliki paid_at).
-     */
     public function getEffectivePaymentStatusAttribute(): string
     {
         $raw = strtolower(trim((string) ($this->payment_status ?? '')));
@@ -100,9 +109,6 @@ class Transaksi extends Model
         return $raw !== '' ? $raw : 'unpaid';
     }
 
-    /**
-     * Nominal akhir efektif tanpa memicu N+1 lazy loading ketika relasi booking belum dimuat.
-     */
     public function getEffectiveTotalAttribute(): int
     {
         $direct = (int) (
@@ -122,9 +128,6 @@ class Transaksi extends Model
         return 0;
     }
 
-    /**
-     * URL publik bukti transfer/QRIS yang diunggah pelanggan.
-     */
     public function getPaymentProofUrlAttribute(): ?string
     {
         $path = trim((string) ($this->payment_proof_path ?? ''));
@@ -143,9 +146,6 @@ class Transaksi extends Model
         return asset('storage/' . ltrim($path, '/'));
     }
 
-    /**
-     * Menentukan apakah transaksi terkunci secara hukum audit sehingga Kasir dilarang mengubah item/harga.
-     */
     public function isEnforcedLocked(): bool
     {
         $isLocked  = (bool) ($this->is_locked ?? true);

@@ -5,18 +5,18 @@ namespace App\Http\Controllers\Kasir;
 use App\Http\Controllers\Controller;
 use App\Models\Booking;
 use App\Services\DailyQuotaService;
+use App\Services\Kasir\KasirCheckinService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 
 class ValidasiTiketController extends Controller
 {
+    public function __construct(
+        private readonly KasirCheckinService $checkinService
+    ) {}
+
     public function validasi(Request $request)
     {
-        if (Cache::add('bookings_expire_overdue_lock', 1, 60)) {
-            Booking::expireOverdueBookings();
-        }
-
         $tz              = defined(DailyQuotaService::class . '::TZ') ? DailyQuotaService::TZ : 'Asia/Jakarta';
         $appTz           = config('app.timezone', 'UTC');
         $nowWib          = Carbon::now($tz);
@@ -24,37 +24,52 @@ class ValidasiTiketController extends Controller
         $startOfTodayApp = $nowWib->copy()->startOfDay()->setTimezone($appTz);
         $endOfTodayApp   = $nowWib->copy()->endOfDay()->setTimezone($appTz);
 
-        // Cocokkan baik jadwal hari ini (booking_date) maupun tiket yang dibuat hari ini (WIB)
-        $semuaAntrean = Booking::with(['vehicle', 'user'])
+        $rawAntrean = Booking::with([
+                'vehicle:id,plate_number,vehicle_name,brand,jumlah_roda,color',
+                'user:id,name,phone,phone_number,email',
+                'layanan:id,nama_layanan,kategori,harga',
+            ])
             ->whereIn('status', ['pending', 'checking'])
             ->where(function ($q) use ($todayWib, $startOfTodayApp, $endOfTodayApp) {
                 $q->where('booking_date', $todayWib)
                     ->orWhereBetween('created_at', [$startOfTodayApp, $endOfTodayApp]);
             })
+            ->orderBy('booking_time', 'asc')
             ->orderBy('created_at', 'asc')
             ->get();
 
-        foreach ($semuaAntrean as $item) {
-            $item->setRelation('kendaraan', $item->vehicle);
-        }
-
         $selectedKode = $request->q ? strtoupper(trim((string) $request->q)) : null;
-        $dataAktif    = $selectedKode
-            ? $semuaAntrean->first(fn ($row) => strtoupper((string) $row->booking_code) === $selectedKode)
-            : $semuaAntrean->first();
+        $initialAktif = $selectedKode
+            ? $rawAntrean->first(fn ($row) => strtoupper((string) $row->booking_code) === $selectedKode)
+            : $rawAntrean->first();
 
-        $tiketHangus = null;
-        if ($selectedKode && !$dataAktif) {
-            $tiketHangus = Booking::with(['vehicle', 'user'])
-                ->where('booking_code', $selectedKode)
-                ->whereIn('status', ['expired', 'Expired', 'EXPIRED', 'hangus', 'Hangus', 'HANGUS'])
-                ->first();
+        $console = $this->checkinService->prepareCheckinConsole(
+            $rawAntrean,
+            $initialAktif,
+            $selectedKode
+        );
 
-            if ($tiketHangus) {
-                $tiketHangus->setRelation('kendaraan', $tiketHangus->vehicle);
+        $semuaAntrean = $console['antreanList'];
+        $dataAktif    = $console['dataAktif'];
+        $searchedRec  = $console['searchedTicketRecord'];
+
+        $tiketHangus   = null;
+        $tiketInfoLain = null;
+
+        if ($searchedRec && !$dataAktif) {
+            $stLower = strtolower((string) $searchedRec->status);
+            if (in_array($stLower, ['expired', 'hangus'], true)) {
+                $tiketHangus = $searchedRec;
+            } else {
+                $tiketInfoLain = $searchedRec;
             }
         }
 
-        return view('kasir.transaksi.validasi', compact('semuaAntrean', 'dataAktif', 'tiketHangus'));
+        return view('kasir.transaksi.validasi', compact(
+            'semuaAntrean',
+            'dataAktif',
+            'tiketHangus',
+            'tiketInfoLain'
+        ));
     }
 }

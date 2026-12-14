@@ -20,9 +20,11 @@ class SosReportController extends Controller
         private readonly SosReportService $sosService
     ) {}
 
-   public function index(Request $request): View
+    public function index(Request $request): View
     {
-        $kasirUser      = Auth::guard('kasir')->user() ?? Auth::user();
+        $kasirUser = Auth::guard('kasir')->user()
+            ?? Auth::guard('superadmin')->user()
+            ?? Auth::user();
         $selectedKode   = trim((string) $request->query('kode', ''));
         $recentBookings = $this->sosService->getRecentBookingsForSos(40);
         $reports        = $this->sosService->getLatestReports(30);
@@ -49,12 +51,13 @@ class SosReportController extends Controller
             'keterangan_kasir.min'      => 'Jelaskan kronologi minimal 10 karakter agar mudah diverifikasi Owner.',
         ]);
 
-        $kasirUser = Auth::guard('kasir')->user() ?? Auth::user();
+        $kasirUser = Auth::guard('kasir')->user()
+            ?? Auth::guard('superadmin')->user()
+            ?? Auth::user();
         if (!$kasirUser) {
             return redirect()->route('login')->with('error', 'Sesi kasir berakhir. Silakan login kembali.');
         }
 
-        // Cegah pengiriman ganda (double-submit) dalam jendela 5 detik
         $dedupKey = 'sos_submit_' . $kasirUser->id . '_' . md5(($validated['booking_id'] ?? '0') . '|' . $validated['jenis_error'] . '|' . trim($validated['keterangan_kasir']));
         if (!Cache::add($dedupKey, 1, 5)) {
             return redirect()

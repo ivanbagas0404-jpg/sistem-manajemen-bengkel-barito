@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\SuperAdmin;
 
 use App\Http\Controllers\Controller;
+use App\Models\AuditLog;
 use App\Models\Booking;
 use App\Models\KuotaHarian;
 use App\Models\SosReport;
@@ -11,6 +12,9 @@ use App\Services\DailyQuotaService;
 use App\Services\WorkshopTelemetryService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class DashboardController extends Controller
@@ -21,12 +25,11 @@ class DashboardController extends Controller
     {
         $payload = $this->buildDashboardData();
 
-        // Feed JSON Real-Time otomatis tanpa reload halaman
         if ($request->wantsJson() || $request->boolean('live')) {
             return response()->json([
-                'status'     => 'ok',
-                'synced_at'  => now(self::TZ)->format('H:i:s') . ' WIB',
-                'kpi'        => [
+                'status'    => 'ok',
+                'synced_at' => now(self::TZ)->format('H:i:s') . ' WIB',
+                'kpi'       => [
                     'total_antrean'       => $payload['kpiTotalAntrean'],
                     'dalam_proses'        => $payload['kpiDalamProses'],
                     'pending_hold'        => $payload['kpiPendingHold'],
@@ -102,7 +105,9 @@ class DashboardController extends Controller
 
     private function buildDashboardData(): array
     {
-        Booking::expireOverdueBookings();
+        if (Cache::add('bookings_expire_overdue_lock', 1, 60)) {
+            Booking::expireOverdueBookings();
+        }
 
         $today    = Carbon::today(self::TZ);
         $todayStr = $today->toDateString();
@@ -112,6 +117,7 @@ class DashboardController extends Controller
 
         $activeStatuses = [
             'pending',
+            'checking',
             'confirmed',
             'checked_in',
             'processing',
@@ -122,15 +128,17 @@ class DashboardController extends Controller
             'ready',
         ];
 
-        $workingStatuses = ['processing', 'in_progress', 'working', 'proses', 'dikerjakan'];
-        $holdStatuses    = ['waiting_approval', 'hold', 'konfirmasi'];
-        $waitingStatuses = ['pending', 'confirmed', 'checked_in', 'waiting', 'menunggu'];
-        $readyStatuses   = ['waiting_payment', 'ready', 'completed', 'paid', 'finished', 'selesai', 'siap_bayar'];
-        $closedStatuses  = ['cancelled', 'batal', 'expired', 'rejected', 'hangus'];
+        $workingStatuses       = ['processing', 'in_progress', 'working', 'proses', 'dikerjakan'];
+        $holdStatuses          = ['waiting_approval', 'hold', 'konfirmasi'];
+        $waitingStatuses       = ['pending', 'checking', 'confirmed', 'checked_in', 'waiting', 'menunggu'];
+        $readyPaymentStatuses  = ['waiting_payment', 'ready', 'siap_bayar'];
+        $finishedStatuses      = ['completed', 'paid', 'finished', 'selesai'];
+        $closedStatuses        = ['cancelled', 'batal', 'dibatalkan', 'expired', 'rejected', 'hangus'];
+        $waitingOrHoldStatuses = array_merge($waitingStatuses, $holdStatuses);
+        $pitStatuses           = array_merge($workingStatuses, $holdStatuses);
 
-        // 1. Tiket Operasional Hari Ini (Menggunakan indeks booking_date & created_at)
         $tiketHariIni = Booking::with([
-                'vehicle:id,plate_number,vehicle_name,jumlah_roda,wheel_type',
+                'vehicle:id,plate_number,vehicle_name,jumlah_roda',
                 'user:id,name',
                 'transaksi:id,booking_id,payment_status,subtotal,total_amount,paid_at',
             ])
@@ -142,85 +150,116 @@ class DashboardController extends Controller
             ->orderByDesc('created_at')
             ->get();
 
-        // 6 KPI Utama
-        $aktifValid      = $tiketHariIni->filter(fn (Booking $b) => !in_array(strtolower((string) $b->status), $closedStatuses, true));
-        $kpiTotalAntrean = $aktifValid->count();
-        $kpiDalamProses  = $aktifValid->filter(fn (Booking $b) => in_array(strtolower((string) $b->status), $workingStatuses, true))->count();
-        $kpiPendingHold  = $aktifValid->filter(fn (Booking $b) => in_array(strtolower((string) $b->status), array_merge($waitingStatuses, $holdStatuses), true))->count();
-        $kpiSelesaiReady = $aktifValid->filter(fn (Booking $b) => in_array(strtolower((string) $b->status), $readyStatuses, true))->count();
+        $useQuotaService = class_exists(DailyQuotaService::class);
+        $kpiTotalAntrean = 0;
+        $kpiDalamProses  = 0;
+        $kpiPendingHold  = 0;
+        $kpiSelesaiReady = 0;
+        $terpakaiServis  = 0;
+        $countServis     = 0;
+        $countCuci       = 0;
+        $countKombo      = 0;
+        $countRoda4      = 0;
+        $countRoda2      = 0;
+        $unitDiPit       = collect();
+        $unitDiWash      = collect();
 
-        // Kuota Servis Hari Ini
-        if (class_exists(DailyQuotaService::class)) {
+        foreach ($tiketHariIni as $b) {
+            $status = strtolower((string) $b->status);
+            if (in_array($status, $closedStatuses, true)) {
+                continue;
+            }
+
+            $type    = strtolower((string) $b->booking_type);
+            $roda    = (int) ($b->vehicle->jumlah_roda ?? 4);
+            $isCombo = in_array($type, ['kombo', 'combo'], true);
+            $isWash  = str_contains($type, 'cuci') && !$isCombo;
+
+            if ($type === 'servis') {
+                $countServis++;
+            } elseif ($isWash) {
+                $countCuci++;
+            } elseif ($isCombo) {
+                $countKombo++;
+            }
+
+            if ($roda === 4) {
+                $countRoda4++;
+            } elseif ($roda === 2) {
+                $countRoda2++;
+            }
+
+            if (in_array($status, $finishedStatuses, true)) {
+                $kpiSelesaiReady++;
+                continue;
+            }
+
+            $kpiTotalAntrean++;
+
+            if (in_array($status, $workingStatuses, true)) {
+                $kpiDalamProses++;
+                if ($isWash) {
+                    $unitDiWash->push($b);
+                }
+            }
+
+            if (in_array($status, $waitingOrHoldStatuses, true)) {
+                $kpiPendingHold++;
+            }
+
+            if (in_array($status, $readyPaymentStatuses, true)) {
+                $kpiSelesaiReady++;
+            }
+
+            if (in_array($status, $pitStatuses, true) && ($type === 'servis' || $isCombo)) {
+                $unitDiPit->push($b);
+            }
+
+            if (!$useQuotaService) {
+                $isToday = ($b->booking_date && Carbon::parse($b->booking_date, self::TZ)->isSameDay($today))
+                    || ($b->created_at && Carbon::parse($b->created_at, self::TZ)->isSameDay($today));
+                if ($isToday && $roda === 4 && ($type === 'servis' || $isCombo)) {
+                    $terpakaiServis++;
+                }
+            }
+        }
+
+        if ($useQuotaService) {
             $quotaInfo        = WorkshopTelemetryService::getLiveQuotaSummary($todayStr);
             $batasKuotaServis = (int) ($quotaInfo['servis_max'] ?? 10);
             $terpakaiServis   = (int) ($quotaInfo['servis_used'] ?? 0);
         } else {
-            $kuotaHariIni = class_exists(KuotaHarian::class)
-                ? KuotaHarian::where('tanggal', $todayStr)->first()
-                : null;
-
+            $kuotaHariIni     = class_exists(KuotaHarian::class) ? KuotaHarian::where('tanggal', $todayStr)->first() : null;
             $batasKuotaServis = (int) ($kuotaHariIni->kuota_servis ?? 10);
-            $terpakaiServis   = $aktifValid->filter(function ($b) use ($today) {
-                $isToday = ($b->booking_date && Carbon::parse($b->booking_date, self::TZ)->isSameDay($today))
-                    || ($b->created_at && Carbon::parse($b->created_at, self::TZ)->isSameDay($today));
-                $type = strtolower((string) $b->booking_type);
-                $roda = (int) ($b->vehicle->jumlah_roda ?? 4);
-                return $isToday
-                    && $roda === 4
-                    && in_array($type, ['servis', 'kombo', 'combo'], true);
-            })->count();
         }
 
-        // Pendapatan Terkunci (Hanya Transaksi Sah Berstatus 'paid' Hari Ini WIB)
         $transaksiHariIni = Transaksi::with([
                 'booking:id,booking_code,booking_type,user_id,kendaraan_id,total_price',
                 'booking.vehicle:id,plate_number,vehicle_name',
                 'booking.user:id,name',
-                'user:id,name',
             ])
             ->whereBetween('created_at', [$startUtc, $endUtc])
             ->orderByDesc('created_at')
             ->get();
 
-        $transaksiLunas = $transaksiHariIni->filter(
-            fn (Transaksi $t) => $t->effective_payment_status === 'paid' && $t->effective_total > 0
-        );
+        $pendapatanTerkunci   = 0;
+        $jumlahTransaksiLunas = 0;
 
-        $pendapatanTerkunci   = $transaksiLunas->sum(fn (Transaksi $t) => $t->effective_total);
-        $jumlahTransaksiLunas = $transaksiLunas->count();
+        foreach ($transaksiHariIni as $t) {
+            if ($t->effective_payment_status === 'paid' && $t->effective_total > 0) {
+                $pendapatanTerkunci += $t->effective_total;
+                $jumlahTransaksiLunas++;
+            }
+        }
 
-        // 2. Kapasitas Slot Bengkel (4 Pit Hoist & 4 Wash Bay)
-        $unitDiPit = $aktifValid->filter(function ($b) use ($workingStatuses, $holdStatuses) {
-            $type   = strtolower((string) $b->booking_type);
-            $status = strtolower((string) $b->status);
-            return in_array($status, array_merge($workingStatuses, $holdStatuses), true)
-                && in_array($type, ['servis', 'kombo', 'combo'], true);
-        })->values();
-
-        $unitDiWash = $aktifValid->filter(function ($b) use ($workingStatuses) {
-            $type   = strtolower((string) $b->booking_type);
-            $status = strtolower((string) $b->status);
-            return in_array($status, $workingStatuses, true)
-                && str_contains($type, 'cuci')
-                && !str_contains($type, 'kombo')
-                && !str_contains($type, 'combo');
-        })->values();
-
-        // 3. Distribusi Layanan & Segmentasi Roda
-        $countServis = $aktifValid->filter(fn ($b) => strtolower((string) $b->booking_type) === 'servis')->count();
-        $countCuci   = $aktifValid->filter(fn ($b) => str_contains(strtolower((string) $b->booking_type), 'cuci') && !str_contains(strtolower((string) $b->booking_type), 'kombo'))->count();
-        $countKombo  = $aktifValid->filter(fn ($b) => in_array(strtolower((string) $b->booking_type), ['kombo', 'combo'], true))->count();
-
-        $countRoda4  = $aktifValid->filter(fn ($b) => (int) ($b->vehicle->jumlah_roda ?? 4) === 4)->count();
-        $countRoda2  = $aktifValid->filter(fn ($b) => (int) ($b->vehicle->jumlah_roda ?? 4) === 2)->count();
-
-        // 4. Ledger Terbaru (5 Baris Ringkas), S.O.S Menunggu & Kepuasan Pelanggan
         $recentLedgers = $transaksiHariIni->take(5);
 
         $sosPendingStates = ['Menunggu', 'menunggu', 'pending', 'open', 'baru', 'PENDING', 'OPEN', 'BARU'];
         $sosMenungguCount = 0;
         $sosMenunggu      = collect();
-        try {
+        $hasSos           = Cache::rememberForever('schema_has_sos_reports_v1', fn () => Schema::hasTable('sos_reports'));
+
+        if ($hasSos) {
             $sosMenungguCount = SosReport::whereIn('status_resolusi', $sosPendingStates)->count();
             if ($sosMenungguCount > 0) {
                 $sosMenunggu = SosReport::with(['user:id,name', 'transaksi:id,invoice_number'])
@@ -229,9 +268,6 @@ class DashboardController extends Controller
                     ->take(3)
                     ->get();
             }
-        } catch (\Throwable $e) {
-            $sosMenungguCount = 0;
-            $sosMenunggu      = collect();
         }
 
         $revSummary  = WorkshopTelemetryService::getReviewSummary();
@@ -269,24 +305,34 @@ class DashboardController extends Controller
         $startUtc = $today->copy()->startOfDay()->setTimezone($appTz);
         $endUtc   = $today->copy()->endOfDay()->setTimezone($appTz);
 
-        $rows = Transaksi::with([
+        $actorId = Auth::guard('superadmin')->id() ?? Auth::id();
+        AuditLog::record(
+            'EXPORT_RINGKASAN_HARIAN',
+            'Transaksi',
+            null,
+            'CSV-' . $today->format('Ymd'),
+            null,
+            ['tanggal' => $today->toDateString()],
+            'SuperAdmin mengekspor ringkasan transaksi harian tanggal ' . $today->toDateString(),
+            $actorId
+        );
+
+        $query = Transaksi::with([
                 'booking:id,booking_code,booking_type,user_id,kendaraan_id,total_price',
                 'booking.vehicle:id,plate_number',
                 'booking.user:id,name',
             ])
             ->whereBetween('created_at', [$startUtc, $endUtc])
-            ->orderByDesc('created_at')
-            ->get();
+            ->orderByDesc('created_at');
 
         $filename = 'ringkasan-harian-autobarito-' . $today->format('Y-m-d') . '.csv';
 
-        return response()->streamDownload(function () use ($rows) {
+        return response()->streamDownload(function () use ($query) {
             $out = fopen('php://output', 'w');
-            // Tambahkan UTF-8 BOM agar Excel Windows membaca karakter & simbol dengan bersih
             fwrite($out, "\xEF\xBB\xBF");
             fputcsv($out, ['No Invoice', 'Kode Booking', 'Pelanggan', 'Plat Nomor', 'Layanan', 'Metode Bayar', 'Total (Rp)', 'Status Kunci', 'Waktu']);
 
-            foreach ($rows as $trx) {
+            foreach ($query->cursor() as $trx) {
                 $nominal = $trx->effective_total;
                 fputcsv($out, [
                     $trx->invoice_number ?? '-',

@@ -7,41 +7,94 @@ use App\Models\Transaksi;
 use App\Models\User;
 use Carbon\Carbon;
 use Carbon\CarbonPeriod;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\LazyCollection;
 
 class LaporanAuditService
 {
     public const TZ = 'Asia/Jakarta';
 
+    private function hasAuditLogsTable(): bool
+    {
+        return Cache::rememberForever('schema_has_audit_logs_v1', function () {
+            return Schema::hasTable('audit_logs');
+        });
+    }
+
+    public function buildPaidTransactionsQuery(array $filters): Builder
+    {
+        $dateFrom = $filters['date_from'] ?? null;
+        $dateTo   = $filters['date_to'] ?? null;
+        $appTz    = config('app.timezone', 'UTC');
+
+        $fromBound = $dateFrom
+            ? Carbon::parse($dateFrom, self::TZ)->startOfDay()->timezone($appTz)
+            : null;
+        $toBound = $dateTo
+            ? Carbon::parse($dateTo, self::TZ)->endOfDay()->timezone($appTz)
+            : null;
+
+        return Transaksi::with([
+                'booking:id,booking_code,booking_type,user_id,kendaraan_id,total_price',
+                'booking.vehicle:id,plate_number,vehicle_name,jumlah_roda',
+                'booking.user:id,name',
+                'verifier:id,name',
+            ])
+            ->where(function (Builder $q) {
+                $q->where('payment_status', 'paid')
+                    ->orWhere(function (Builder $legacy) {
+                        $legacy->whereNotNull('paid_at')
+                            ->whereNotIn('payment_status', ['rejected', 'pending_verification']);
+                    });
+            })
+            ->when($fromBound, fn (Builder $q) => $q->where('created_at', '>=', $fromBound))
+            ->when($toBound, fn (Builder $q) => $q->where('created_at', '<=', $toBound))
+            ->orderByDesc('created_at');
+    }
+
+    public function cursorPaidTransactions(array $filters): LazyCollection
+    {
+        return $this->buildPaidTransactionsQuery($filters)->cursor();
+    }
+
     public function buildFullPayload(array $filters): array
     {
         $dateFrom = $filters['date_from'] ?? null;
         $dateTo   = $filters['date_to'] ?? null;
+        $appTz    = config('app.timezone', 'UTC');
 
-        // 1. Query Transaksi pada periode terpilih
-        $trxQuery = Transaksi::with([
-                'booking.vehicle',
-                'booking.kendaraan',
-                'booking.user',
-                'booking.approvedItems',
-                'user',
-                'verifier',
+        $fromBound = $dateFrom
+            ? Carbon::parse($dateFrom, self::TZ)->startOfDay()->timezone($appTz)
+            : null;
+        $toBound = $dateTo
+            ? Carbon::parse($dateTo, self::TZ)->endOfDay()->timezone($appTz)
+            : null;
+
+        $allTransactions = Transaksi::with([
+                'booking:id,booking_code,booking_type,user_id,kendaraan_id,total_price',
+                'booking.vehicle:id,plate_number,vehicle_name,jumlah_roda',
+                'booking.user:id,name',
+                'booking.approvedItems:id,booking_id,item_type,agreed_price',
+                'user:id,name',
+                'verifier:id,name',
             ])
-            ->when($dateFrom, fn ($q) => $q->whereDate('created_at', '>=', $dateFrom))
-            ->when($dateTo, fn ($q) => $q->whereDate('created_at', '<=', $dateTo))
-            ->orderByDesc('created_at');
+            ->when($fromBound, fn ($q) => $q->where('created_at', '>=', $fromBound))
+            ->when($toBound, fn ($q) => $q->where('created_at', '<=', $toBound))
+            ->orderByDesc('created_at')
+            ->limit(2500)
+            ->get();
 
-        $allTransactions = $trxQuery->get();
         $paidTransactions = $allTransactions->filter(fn (Transaksi $t) => $t->effective_payment_status === 'paid');
 
-        // 2. Agregasi KPI Keuangan
         $grossRevenue      = $paidTransactions->sum(fn (Transaksi $t) => $t->effective_total);
         $totalSubtotal     = $paidTransactions->sum(fn (Transaksi $t) => (int) ($t->subtotal ?: $t->effective_total));
         $totalTax          = $paidTransactions->sum(fn (Transaksi $t) => (int) $t->tax_amount);
         $totalPaidCount    = $paidTransactions->count();
         $averageTicketSize = $totalPaidCount > 0 ? (int) round($grossRevenue / $totalPaidCount) : 0;
 
-        // Komposisi Metode Pembayaran
         $cashRevenue = $paidTransactions
             ->filter(fn (Transaksi $t) => strtolower((string) $t->payment_method) === 'cash')
             ->sum(fn (Transaksi $t) => $t->effective_total);
@@ -52,7 +105,6 @@ class LaporanAuditService
 
         $transferRevenue = max(0, $grossRevenue - $cashRevenue - $qrisRevenue);
 
-        // 3. Breakdown Pendapatan per Kategori Layanan & Jenis Roda
         $revServis = 0;
         $revCuci   = 0;
         $revKombo  = 0;
@@ -70,9 +122,9 @@ class LaporanAuditService
         $revAdjustmentItem = 0;
 
         foreach ($paidTransactions as $trx) {
-            $nom = $trx->effective_total;
+            $nom     = $trx->effective_total;
             $booking = $trx->booking;
-            $bType = strtolower((string) ($booking->booking_type ?? 'servis'));
+            $bType   = strtolower((string) ($booking->booking_type ?? 'servis'));
 
             if (str_contains($bType, 'kombo') || str_contains($bType, 'combo')) {
                 $revKombo += $nom;
@@ -85,7 +137,7 @@ class LaporanAuditService
                 $cntServis++;
             }
 
-            $veh = $booking?->vehicle ?? $booking?->kendaraan;
+            $veh  = $booking?->vehicle;
             $roda = (int) ($veh->jumlah_roda ?? 4);
             if ($roda === 2) {
                 $revRoda2 += $nom;
@@ -95,11 +147,10 @@ class LaporanAuditService
                 $cntRoda4++;
             }
 
-            // Rincian Jasa vs Sparepart vs Koreksi SuperAdmin
             $snapshot = is_array($trx->items) ? $trx->items : [];
             if (!empty($snapshot)) {
                 foreach ($snapshot as $it) {
-                    $iType = strtolower((string) ($it['item_type'] ?? 'service'));
+                    $iType  = strtolower((string) ($it['item_type'] ?? 'service'));
                     $iPrice = (int) ($it['price'] ?? $it['agreed_price'] ?? 0);
                     if ($iType === 'part') {
                         $revPartItem += $iPrice;
@@ -122,10 +173,8 @@ class LaporanAuditService
             }
         }
 
-        // 4. Tren Pendapatan Harian (Maksimal 31 hari terakhir dalam rentang untuk visualisasi grafik)
         $dailyTrend = $this->buildDailyTrend($paidTransactions, $dateFrom, $dateTo);
 
-        // 5. Detektor Anomali Rekonsiliasi & Risiko Audit
         $unlockedPaidTrx = $paidTransactions->filter(fn (Transaksi $t) => !(bool) ($t->is_locked ?? true));
         $varianceTrx = $allTransactions->filter(function (Transaksi $t) {
             if (!$t->booking) {
@@ -135,36 +184,63 @@ class LaporanAuditService
             $tTotal = $t->effective_total;
             return $bTotal > 0 && $tTotal > 0 && $bTotal !== $tTotal;
         });
-        $rejectedTrx = $allTransactions->filter(fn (Transaksi $t) => $t->effective_payment_status === 'rejected');
+        $rejectedTrx      = $allTransactions->filter(fn (Transaksi $t) => $t->effective_payment_status === 'rejected');
         $pendingVerifyTrx = $allTransactions->filter(fn (Transaksi $t) => $t->effective_payment_status === 'pending_verification');
 
-        // 6. Query Forensic Audit Trail (Paginated) + Opsi Filter Dropdown
-        $hasAuditTable = Schema::hasTable('audit_logs');
+        $hasAuditTable = $this->hasAuditLogsTable();
         $auditLogs = $hasAuditTable
-            ? AuditLog::with('user')->filter($filters)->orderByDesc('created_at')->paginate(15)->withQueryString()
+            ? AuditLog::with('user:id,name,role')->filter($filters)->orderByDesc('created_at')->paginate(15)->withQueryString()
             : collect();
 
-        $auditSummary = [
-            'total'    => $hasAuditTable ? AuditLog::filter($filters)->count() : 0,
-            'critical' => $hasAuditTable ? AuditLog::filter(array_merge($filters, ['risk_level' => 'critical']))->count() : 0,
-            'warning'  => $hasAuditTable ? AuditLog::filter(array_merge($filters, ['risk_level' => 'warning']))->count() : 0,
-            'normal'   => $hasAuditTable ? AuditLog::filter(array_merge($filters, ['risk_level' => 'normal']))->count() : 0,
-        ];
+        if ($hasAuditTable) {
+            $criticalCond = "(action LIKE '%UNLOCK%' OR action LIKE '%DELETE%' OR action LIKE '%REJECT%' OR action LIKE '%CANCEL%')";
+            $warningCond  = "(action LIKE '%EDIT%' OR action LIKE '%OVERRIDE%' OR action LIKE '%UPDATE%' OR action LIKE '%RESET%')";
 
-        $availableActions = $hasAuditTable
-            ? AuditLog::select('action')->distinct()->orderBy('action')->pluck('action')->all()
-            : [];
+            $summaryRow = AuditLog::filter($filters)
+                ->selectRaw("
+                    COUNT(*) as total,
+                    COALESCE(SUM(CASE WHEN {$criticalCond} THEN 1 ELSE 0 END), 0) as critical,
+                    COALESCE(SUM(CASE WHEN NOT {$criticalCond} AND {$warningCond} THEN 1 ELSE 0 END), 0) as warning,
+                    COALESCE(SUM(CASE WHEN NOT {$criticalCond} AND NOT {$warningCond} THEN 1 ELSE 0 END), 0) as normal
+                ")
+                ->first();
 
-        $availableTargets = $hasAuditTable
-            ? AuditLog::select('target_type')->whereNotNull('target_type')->distinct()->orderBy('target_type')->pluck('target_type')->all()
-            : [];
+            $auditSummary = [
+                'total'    => (int) ($summaryRow->total ?? 0),
+                'critical' => (int) ($summaryRow->critical ?? 0),
+                'warning'  => (int) ($summaryRow->warning ?? 0),
+                'normal'   => (int) ($summaryRow->normal ?? 0),
+            ];
 
-        $actorIds = $hasAuditTable
-            ? AuditLog::select('user_id')->whereNotNull('user_id')->distinct()->pluck('user_id')->all()
-            : [];
-        $availableActors = !empty($actorIds)
-            ? User::whereIn('id', $actorIds)->orderBy('name')->get(['id', 'name', 'role'])
-            : collect();
+            $filterMeta = Cache::remember('audit_filter_meta_v1', 60, function () {
+                $actions  = AuditLog::select('action')->distinct()->orderBy('action')->pluck('action')->all();
+                $targets  = AuditLog::select('target_type')->whereNotNull('target_type')->distinct()->orderBy('target_type')->pluck('target_type')->all();
+                $actorIds = AuditLog::select('user_id')->whereNotNull('user_id')->distinct()->pluck('user_id')->all();
+                $actors   = !empty($actorIds)
+                    ? User::whereIn('id', $actorIds)->orderBy('name')->get(['id', 'name', 'role'])
+                    : collect();
+
+                return [
+                    'actions' => $actions,
+                    'targets' => $targets,
+                    'actors'  => $actors,
+                ];
+            });
+
+            $availableActions = $filterMeta['actions'];
+            $availableTargets = $filterMeta['targets'];
+            $availableActors  = $filterMeta['actors'];
+        } else {
+            $auditSummary = [
+                'total'    => 0,
+                'critical' => 0,
+                'warning'  => 0,
+                'normal'   => 0,
+            ];
+            $availableActions = [];
+            $availableTargets = [];
+            $availableActors  = collect();
+        }
 
         return [
             'filters'            => $filters,
@@ -206,7 +282,7 @@ class LaporanAuditService
 
     public function buildAuditDetailPayload(AuditLog $auditLog): array
     {
-        $auditLog->loadMissing('user');
+        $auditLog->loadMissing('user:id,name,role');
 
         $relatedTransaksiUrl = null;
         if (strcasecmp((string) $auditLog->target_type, 'Transaksi') === 0 && $auditLog->target_id) {
@@ -233,11 +309,15 @@ class LaporanAuditService
         ];
     }
 
-    private function buildDailyTrend($paidTransactions, ?string $dateFrom, ?string $dateTo): array
+    private function buildDailyTrend(Collection $paidTransactions, ?string $dateFrom, ?string $dateTo): array
     {
-        $now = Carbon::now(self::TZ);
-        $end = $dateTo ? Carbon::parse($dateTo, self::TZ) : $now->copy();
+        $now   = Carbon::now(self::TZ);
+        $end   = $dateTo ? Carbon::parse($dateTo, self::TZ) : $now->copy();
         $start = $dateFrom ? Carbon::parse($dateFrom, self::TZ) : $end->copy()->subDays(13);
+
+        if ($start->gt($end)) {
+            [$start, $end] = [$end->copy(), $start->copy()];
+        }
 
         if ($start->diffInDays($end) > 30) {
             $start = $end->copy()->subDays(30);
@@ -251,9 +331,9 @@ class LaporanAuditService
         $maxVal = 1;
 
         foreach (CarbonPeriod::create($start, $end) as $day) {
-            $key = $day->format('Y-m-d');
+            $key     = $day->format('Y-m-d');
             $dayRows = $grouped->get($key, collect());
-            $total = $dayRows->sum(fn (Transaksi $t) => $t->effective_total);
+            $total   = $dayRows->sum(fn (Transaksi $t) => $t->effective_total);
             if ($total > $maxVal) {
                 $maxVal = $total;
             }

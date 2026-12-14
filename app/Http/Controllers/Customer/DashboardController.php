@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Customer;
 
 use App\Http\Controllers\Controller;
+use App\Http\Controllers\SuperAdmin\MonitoringController;
 use App\Models\AuditLog;
 use App\Models\Booking;
 use App\Models\BookingItem;
@@ -19,6 +20,8 @@ use Illuminate\Support\Facades\Storage;
 
 class DashboardController extends Controller
 {
+    private const REVIEW_WINDOW_DAYS = 7;
+
     private function currentCustomer()
     {
         return Auth::guard('customer')->user() ?? Auth::user();
@@ -50,8 +53,11 @@ class DashboardController extends Controller
                 'confirmed',
                 'checked_in',
                 'processing',
+                'in_progress',
+                'working',
                 'waiting_approval',
                 'waiting_payment',
+                'ready',
             ])
             ->orderByDesc('created_at')
             ->get();
@@ -78,6 +84,7 @@ class DashboardController extends Controller
             ])
             ->where('user_id', $customerId)
             ->whereIn('status', ['completed', 'paid', 'finished'])
+            ->where('updated_at', '>=', now()->subDays(self::REVIEW_WINDOW_DAYS))
             ->whereDoesntHave('review')
             ->orderByDesc('updated_at')
             ->first();
@@ -145,7 +152,10 @@ class DashboardController extends Controller
                 ->whereIn('status', $completedStatuses)
                 ->count();
 
-        $unratedBooking = $riwayatServis->first(fn ($rs) => $rs->review === null);
+        $recentThreshold = now()->subDays(self::REVIEW_WINDOW_DAYS);
+        $unratedBooking  = $riwayatServis->first(
+            fn ($rs) => $rs->review === null && $rs->updated_at && $rs->updated_at->gte($recentThreshold)
+        );
 
         if (!$unratedBooking && $totalRiwayat > 3) {
             $unratedBooking = $this->fetchUnratedBooking($customerId);
@@ -158,6 +168,8 @@ class DashboardController extends Controller
         $todayQuota = DailyQuotaService::getQuotaForDate(
             now(DailyQuotaService::TZ)->toDateString()
         );
+        $workshopHours  = MonitoringController::getWorkshopHours();
+        $workshopStatus = MonitoringController::evaluateOperatingStatus();
 
         return view('customer.dashboard.index', compact(
             'user',
@@ -168,7 +180,9 @@ class DashboardController extends Controller
             'riwayatServis',
             'totalRiwayat',
             'unratedBooking',
-            'todayQuota'
+            'todayQuota',
+            'workshopHours',
+            'workshopStatus'
         ));
     }
 
@@ -213,7 +227,8 @@ class DashboardController extends Controller
                 $lockedBooking->recalculateTotals();
                 $this->syncUnpaidTransactionTotal($lockedBooking);
 
-                if ($lockedBooking->pendingPartItems()->count() === 0 && $lockedBooking->status === 'waiting_approval') {
+                $remainingPending = $lockedBooking->items()->where('approval_status', 'pending')->count();
+                if ($remainingPending === 0 && $lockedBooking->status === 'waiting_approval') {
                     $lockedBooking->status = 'processing';
                     $lockedBooking->save();
                 }
@@ -259,7 +274,8 @@ class DashboardController extends Controller
             $lockedBooking->recalculateTotals();
             $this->syncUnpaidTransactionTotal($lockedBooking);
 
-            if ($lockedBooking->pendingPartItems()->count() === 0 && $lockedBooking->status === 'waiting_approval') {
+            $remainingPending = $lockedBooking->items()->where('approval_status', 'pending')->count();
+            if ($remainingPending === 0 && $lockedBooking->status === 'waiting_approval') {
                 $lockedBooking->status = 'processing';
                 $lockedBooking->save();
             }
@@ -304,7 +320,7 @@ class DashboardController extends Controller
         }
 
         $payStatus = (string) ($tx->payment_status ?? '');
-        if (in_array($payStatus, ['paid', 'completed'], true)) {
+        if (in_array($payStatus, ['paid', 'completed'], true) || (bool) ($tx->is_locked ?? false)) {
             return;
         }
 
@@ -375,12 +391,13 @@ class DashboardController extends Controller
                     ];
                 }
 
-                if ($booking->approvedItems()->count() === 0) {
+                $approvedCount = $booking->items()->where('approval_status', 'approved')->count();
+                if ($approvedCount === 0) {
                     $booking->ensureDefaultItems();
                 }
                 $booking->recalculateTotals();
 
-                $total = (int) ($booking->total_price ?: $booking->approvedItems()->sum('agreed_price'));
+                $total = (int) ($booking->total_price ?: $booking->items()->where('approval_status', 'approved')->sum('agreed_price'));
 
                 if ($total <= 0) {
                     return [
@@ -436,6 +453,12 @@ class DashboardController extends Controller
                 }
                 if (in_array('verified_by', $cols, true)) {
                     $transaksi->verified_by = null;
+                }
+                if (in_array('verified_at', $cols, true)) {
+                    $transaksi->verified_at = null;
+                }
+                if (in_array('is_locked', $cols, true)) {
+                    $transaksi->is_locked = false;
                 }
 
                 $transaksi->save();
@@ -496,7 +519,8 @@ class DashboardController extends Controller
             'rating.required' => 'Silakan pilih bintang penilaian (1 sampai 5).',
         ]);
 
-        $customerId = $this->currentCustomerId();
+        $user       = $this->currentCustomer();
+        $customerId = (int) $user->id;
         $booking    = Booking::where('booking_code', $booking_code)
             ->where('user_id', $customerId)
             ->whereIn('status', ['completed', 'paid', 'finished'])
@@ -508,13 +532,24 @@ class DashboardController extends Controller
             ->values()
             ->toArray();
 
+        $rawType  = strtolower((string) ($booking->booking_type ?? 'servis'));
+        $category = match (true) {
+            str_contains($rawType, 'kombo') || str_contains($rawType, 'combo') => 'kombo',
+            str_contains($rawType, 'cuci') || str_contains($rawType, 'wash')   => 'cuci',
+            default                                                            => 'servis',
+        };
+
         ServiceReview::updateOrCreate(
             ['booking_id' => $booking->id],
             [
-                'user_id'      => $customerId,
-                'rating'       => (int) $request->rating,
-                'service_tags' => $tags,
-                'comment'      => trim((string) $request->input('comment', '')) ?: null,
+                'user_id'          => $customerId,
+                'kendaraan_id'     => $booking->kendaraan_id,
+                'reviewer_name'    => $user->name ?? 'Pelanggan',
+                'service_category' => $category,
+                'rating'           => (int) $request->rating,
+                'service_tags'     => $tags,
+                'comment'          => trim((string) $request->input('comment', '')) ?: null,
+                'is_published'     => true,
             ]
         );
 
@@ -538,15 +573,18 @@ class DashboardController extends Controller
                 'items:id,booking_id,item_name,approval_status,agreed_price,mechanic_note,created_at',
                 'transaksi:id,booking_id,payment_status,payment_method,rejection_reason',
             ])
-            ->select(['id', 'user_id', 'vehicle_id', 'booking_code', 'status', 'total_price', 'updated_at'])
+            ->select(['id', 'user_id', 'kendaraan_id', 'booking_code', 'status', 'total_price', 'updated_at'])
             ->where('user_id', $customerId)
             ->whereIn('status', [
                 'pending',
                 'confirmed',
                 'checked_in',
                 'processing',
+                'in_progress',
+                'working',
                 'waiting_approval',
                 'waiting_payment',
+                'ready',
             ])
             ->get();
 
@@ -554,7 +592,7 @@ class DashboardController extends Controller
                 'vehicle:id,plate_number,vehicle_name',
                 'review:id,booking_id',
             ])
-            ->select(['id', 'user_id', 'vehicle_id', 'booking_code', 'status', 'updated_at'])
+            ->select(['id', 'user_id', 'kendaraan_id', 'booking_code', 'status', 'updated_at'])
             ->where('user_id', $customerId)
             ->whereIn('status', ['completed', 'paid', 'finished'])
             ->where('updated_at', '>=', now()->subMinutes(5))
@@ -586,7 +624,7 @@ class DashboardController extends Controller
             $plate = strtoupper($veh->plate_number ?? 'UNIT ANDA');
             $vName = $veh->vehicle_name ?? 'Kendaraan';
 
-            if ($b->status === 'waiting_payment') {
+            if (in_array($b->status, ['waiting_payment', 'ready'], true)) {
                 $txPayState = (string) ($b->transaksi->payment_status ?? '');
                 if ($txPayState === 'rejected') {
                     $statusMessage = "❌ Bukti pembayaran {$plate} ditolak Kasir: " . ($b->transaksi->rejection_reason ?? 'Silakan unggah ulang bukti yang valid.');
@@ -595,7 +633,7 @@ class DashboardController extends Controller
                 } else {
                     $statusMessage = "🎉 Pengerjaan {$vName} ({$plate}) SELESAI! Silakan lakukan pembayaran di kasir atau via QRIS.";
                 }
-            } elseif ($b->status === 'processing') {
+            } elseif (in_array($b->status, ['processing', 'in_progress', 'working'], true)) {
                 $statusMessage = "🔧 Mekanik sedang mengerjakan kendaraan {$vName} ({$plate}).";
             }
 

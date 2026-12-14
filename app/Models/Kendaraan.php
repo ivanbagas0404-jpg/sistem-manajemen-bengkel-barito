@@ -37,9 +37,6 @@ class Kendaraan extends Model
         return $this->hasMany(Booking::class, 'kendaraan_id');
     }
 
-    /**
-     * Format standar nomor polisi Indonesia: "AB 1234 XY"
-     */
     public static function formatPlate(?string $raw): string
     {
         $clean = strtoupper(preg_replace('/[^A-Z0-9]/i', '', (string) $raw));
@@ -54,9 +51,11 @@ class Kendaraan extends Model
         return strtoupper(preg_replace('/\s+/', ' ', trim((string) $raw)));
     }
 
-    /**
-     * Gabungan Brand + Model bebas duplikasi prefix (Contoh: "TOYOTA Fortuner 2.8 VRZ / GR Sport")
-     */
+    public static function compactPlate(?string $raw): string
+    {
+        return strtoupper(preg_replace('/[^A-Z0-9]/i', '', (string) $raw));
+    }
+
     public function getDisplayTitleAttribute(): string
     {
         $brand = strtoupper(trim((string) $this->brand));
@@ -67,6 +66,11 @@ class Kendaraan extends Model
         }
 
         return trim($brand . ' ' . $name);
+    }
+
+    public function getWheelCodeAttribute(): string
+    {
+        return 'R' . max(2, (int) ($this->jumlah_roda ?? 4));
     }
 
     public function scopePrimary(Builder $query): Builder

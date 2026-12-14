@@ -7,13 +7,31 @@ use App\Models\Layanan;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 
 class SpkVisionOcrService
 {
+    public const CATALOG_CACHE_KEY = 'workshop_price_catalog_v1';
+
+    public static function clearCatalogCache(): void
+    {
+        Cache::forget(self::CATALOG_CACHE_KEY);
+    }
+
     public function getWorkshopPriceCatalog(): array
     {
-        return Cache::remember('workshop_price_catalog_v1', 300, function () {
-            $dbServices = Layanan::all()->map(function ($l) {
+        return Cache::remember(self::CATALOG_CACHE_KEY, 300, function () {
+            $hasActiveCol = Cache::rememberForever('schema_layanans_has_is_active', function () {
+                return Schema::hasTable('layanans') && Schema::hasColumn('layanans', 'is_active');
+            });
+
+            $query = Layanan::query();
+            if ($hasActiveCol) {
+                $query->where('is_active', true);
+            }
+
+            $dbServices = $query->get()->map(function ($l) {
                 $nama  = $l->nama_layanan ?? $l->name ?? 'Layanan Bengkel';
                 $harga = (int) ($l->harga ?? $l->price ?? 0);
                 $kat   = strtolower((string) ($l->kategori ?? $l->category ?? 'service'));
@@ -154,9 +172,15 @@ class SpkVisionOcrService
                             ];
                         }
                     }
+                } else {
+                    Log::warning('SpkVisionOcrService Gemini non-200 fallback', [
+                        'status' => $response->status(),
+                    ]);
                 }
             } catch (\Throwable $e) {
-                // Fallback otomatis ke Hybrid Local OCR di browser
+                Log::warning('SpkVisionOcrService Gemini exception fallback', [
+                    'error' => $e->getMessage(),
+                ]);
             }
         }
 

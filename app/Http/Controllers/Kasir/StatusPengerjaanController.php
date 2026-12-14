@@ -7,6 +7,7 @@ use App\Models\AuditLog;
 use App\Models\Booking;
 use App\Models\BookingItem;
 use App\Models\Transaksi;
+use App\Services\Kasir\KasirPosService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
@@ -16,8 +17,29 @@ use RuntimeException;
 
 class StatusPengerjaanController extends Controller
 {
-    private function currentOperatorId(): ?int
+    public function __construct(
+        private readonly KasirPosService $posService
+    ) {}
+
+    private const ALLOWED_STATUSES = [
+        'pending',
+        'confirmed',
+        'checked_in',
+        'processing',
+        'in_progress',
+        'working',
+        'waiting_approval',
+        'waiting_payment',
+        'ready',
+        'completed',
+    ];
+
+    private function currentOperatorId(Request $request): ?int
     {
+        if ($request->attributes->get('superadmin_supervision') && Auth::guard('superadmin')->check()) {
+            return Auth::guard('superadmin')->id();
+        }
+
         return Auth::guard('kasir')->id()
             ?? Auth::guard('superadmin')->id()
             ?? Auth::id();
@@ -25,32 +47,46 @@ class StatusPengerjaanController extends Controller
 
     private function transaksiColumns(): array
     {
-        return Cache::remember('schema_cols_transaksis', 3600, function () {
+        return Cache::rememberForever('schema_cols_v2_transaksis', function () {
             return Schema::hasTable('transaksis') ? Schema::getColumnListing('transaksis') : [];
         });
     }
 
-    private function isBookingLocked(Booking $booking): bool
+    private function respondAfterUpdate(Request $request, string $message, ?string $redirectUrl = null)
     {
-        $booking->loadMissing('transaksi');
-        if (!$booking->transaksi) {
-            return false;
+        if ($request->expectsJson() || $request->ajax()) {
+            return response()->json([
+                'success'  => true,
+                'message'  => $message,
+                'redirect' => $redirectUrl,
+            ]);
         }
 
-        if (method_exists($booking->transaksi, 'isEnforcedLocked')) {
-            return $booking->transaksi->isEnforcedLocked();
+        if ($redirectUrl) {
+            return redirect($redirectUrl)->with('success', $message);
         }
 
-        $isLocked = (bool) ($booking->transaksi->is_locked ?? false);
-        $isPaid   = strtolower((string) ($booking->transaksi->payment_status ?? '')) === 'paid'
-            || $booking->transaksi->paid_at !== null;
+        return redirect()->back()->with('success', $message);
+    }
 
-        return $isLocked && $isPaid;
+    private function respondError(Request $request, string $message, int $code = 422)
+    {
+        if ($request->expectsJson() || $request->ajax()) {
+            return response()->json([
+                'success' => false,
+                'message' => $message,
+            ], $code);
+        }
+
+        return redirect()->back()->with('error', $message);
     }
 
     public function antrean()
     {
-        // Muat 'vehicle' sekali saja, lalu alias-kan ke 'kendaraan' di memori untuk mencegah query SQL ganda
+        if (Cache::add('bookings_expire_overdue_lock', 1, 60)) {
+            Booking::expireOverdueBookings();
+        }
+
         $allActive = Booking::with([
                 'vehicle',
                 'user',
@@ -63,23 +99,23 @@ class StatusPengerjaanController extends Controller
                 'confirmed',
                 'checked_in',
                 'processing',
+                'in_progress',
+                'working',
                 'waiting_approval',
                 'waiting_payment',
+                'ready',
             ])
             ->orderBy('created_at', 'asc')
             ->get();
 
         foreach ($allActive as $b) {
-            $b->setRelation('kendaraan', $b->vehicle);
-            $b->setRelation('transaction', $b->transaksi);
-            $b->setRelation('approvedItems', $b->items->where('approval_status', 'approved')->values());
-            $b->setRelation('pendingPartItems', $b->items->where('approval_status', 'pending')->values());
+            $this->posService->hydrateBookingAliases($b);
         }
 
         $menunggu   = $allActive->whereIn('status', ['pending', 'confirmed', 'checked_in'])->values();
-        $proses     = $allActive->where('status', 'processing')->values();
+        $proses     = $allActive->whereIn('status', ['processing', 'in_progress', 'working'])->values();
         $konfirmasi = $allActive->where('status', 'waiting_approval')->values();
-        $selesai    = $allActive->where('status', 'waiting_payment')->values();
+        $selesai    = $allActive->whereIn('status', ['waiting_payment', 'ready'])->values();
 
         return view('kasir.antrean.index', compact(
             'menunggu',
@@ -92,35 +128,28 @@ class StatusPengerjaanController extends Controller
     public function updateStatus(Request $request)
     {
         $request->validate([
-            'booking_id' => 'required|exists:bookings,id',
-            'status'     => 'required|string',
+            'booking_id'        => 'required|exists:bookings,id',
+            'status'            => 'required|string|in:' . implode(',', self::ALLOWED_STATUSES),
+            'subtotal_services' => 'nullable|numeric|min:0',
+            'tax_amount'        => 'nullable|numeric|min:0',
+            'total_price'       => 'nullable|numeric|min:0',
+        ], [
+            'status.in' => 'Status operasional yang dipilih tidak valid.',
         ]);
 
         $newStatus  = $request->status;
-        $operatorId = $this->currentOperatorId();
+        $operatorId = $this->currentOperatorId($request);
 
-        $bookingCheck = Booking::with('transaksi')->findOrFail($request->booking_id);
+        $bookingCheck = Booking::with(['transaksi', 'items'])->findOrFail($request->booking_id);
 
-        if ($this->isBookingLocked($bookingCheck)) {
-            $inv = $bookingCheck->transaksi->invoice_number ?? $bookingCheck->booking_code;
-            $err = "Transaksi {$inv} sudah LUNAS dan DIKUNCI (LOCKED) oleh SuperAdmin.";
-            if ($request->expectsJson() || $request->ajax()) {
-                return response()->json(['message' => $err], 423);
-            }
-            return redirect()->back()->with('error', $err);
+        if ($this->posService->isBookingLocked($bookingCheck)) {
+            return $this->respondError($request, $this->posService->lockedMessage($bookingCheck), 423);
         }
 
-        // Cegah tiket Cuci (Harga Pasti) masuk ke kolom Butuh Konfirmasi
         if ($newStatus === 'waiting_approval' && $bookingCheck->isWashOnly()) {
-            if ($request->expectsJson() || $request->ajax()) {
-                return response()->json([
-                    'message' => 'Tiket kategori Cuci (Harga Pasti) tidak memerlukan penggantian sparepart.',
-                ], 422);
-            }
-            return redirect()->back()->with('error', 'Tiket kategori Cuci (Harga Pasti) tidak memerlukan penggantian sparepart.');
+            return $this->respondError($request, 'Tiket kategori Cuci (Harga Pasti) tidak memerlukan penggantian sparepart.');
         }
 
-        // 1. Jika kasir/mekanik mengisi detail part di kolom Butuh Konfirmasi
         if ($newStatus === 'waiting_approval' && ($request->filled('part_name') || is_array($request->input('parts')))) {
             $partsToCreate = [];
 
@@ -165,10 +194,7 @@ class StatusPengerjaanController extends Controller
             }
 
             if (empty($partsToCreate)) {
-                if ($request->expectsJson() || $request->ajax()) {
-                    return response()->json(['message' => 'Minimal 1 komponen sparepart wajib diisi.'], 422);
-                }
-                return redirect()->back()->with('error', 'Minimal 1 komponen sparepart wajib diisi.');
+                return $this->respondError($request, 'Minimal 1 komponen sparepart wajib diisi.');
             }
 
             DB::transaction(function () use ($bookingCheck, $partsToCreate, $operatorId) {
@@ -191,6 +217,7 @@ class StatusPengerjaanController extends Controller
                 }
 
                 $lockedBooking->recalculateTotals();
+                $this->posService->syncUnpaidTransactionTotal($lockedBooking);
                 $lockedBooking->status = 'waiting_approval';
                 $lockedBooking->save();
 
@@ -214,21 +241,38 @@ class StatusPengerjaanController extends Controller
                 $msg          = 'Part "' . $single['name'] . '" (' . $labelUrgensi . ') berhasil dikirim ke Dashboard Pelanggan!';
             }
 
-            return redirect()->back()->with('success', $msg);
+            return $this->respondAfterUpdate($request, $msg);
         }
 
-        // 2. Proses Pelunasan Atomik di Terminal POS
+        if ($newStatus === 'waiting_approval' && !$bookingCheck->items()->where('approval_status', 'pending')->exists()) {
+            return $this->respondError($request, 'Masukkan minimal 1 komponen sparepart terlebih dahulu sebelum memindahkan unit ke kolom Butuh Konfirmasi.');
+        }
+
         if ($newStatus === 'completed') {
+            if (method_exists($bookingCheck, 'ensureDefaultItems')) {
+                $bookingCheck->ensureDefaultItems();
+            }
+            if ((int) $bookingCheck->total_price <= 0 && method_exists($bookingCheck, 'recalculateTotals')) {
+                $bookingCheck->recalculateTotals();
+                $bookingCheck->refresh();
+            }
+
             $method    = strtolower(trim((string) $request->input('payment_method', 'cash')));
             $isDigital = in_array($method, ['qris', 'qris_bri', 'shopeepay', 'transfer'], true);
 
-            $subtotal = (int) ($request->subtotal_services ?? $bookingCheck->subtotal_services ?? 0);
-            $tax      = (int) ($request->tax_amount ?? $bookingCheck->tax_amount ?? 0);
-            $total    = (int) ($request->total_price ?? $bookingCheck->total_price ?? ($subtotal + $tax));
+            $subtotal = $request->filled('subtotal_services')
+                ? (int) $request->subtotal_services
+                : (int) ($bookingCheck->subtotal_services ?? 0);
+            $tax      = $request->filled('tax_amount')
+                ? (int) $request->tax_amount
+                : (int) ($bookingCheck->tax_amount ?? 0);
+            $total    = $request->filled('total_price')
+                ? (int) $request->total_price
+                : (int) ($bookingCheck->total_price > 0 ? $bookingCheck->total_price : ($subtotal + $tax));
 
             $rawReceived = (int) preg_replace('/[^0-9]/', '', (string) $request->input('amount_received', 0));
             if (!$isDigital && $rawReceived > 0 && $rawReceived < $total) {
-                return redirect()->back()->with('error', 'Nominal uang tunai yang diterima (Rp ' . number_format($rawReceived, 0, ',', '.') . ') kurang dari Grand Total tagihan (Rp ' . number_format($total, 0, ',', '.') . ').');
+                return $this->respondError($request, 'Nominal uang tunai yang diterima (Rp ' . number_format($rawReceived, 0, ',', '.') . ') kurang dari Grand Total tagihan (Rp ' . number_format($total, 0, ',', '.') . ').');
             }
 
             $received = $isDigital ? $total : ($rawReceived > 0 ? $rawReceived : $total);
@@ -330,25 +374,29 @@ class StatusPengerjaanController extends Controller
                 });
             } catch (RuntimeException $e) {
                 if ($e->getMessage() === 'ALREADY_PAID') {
-                    return redirect()
-                        ->route('kasir.struk', $bookingCheck->booking_code)
-                        ->with('success', 'Transaksi ini sudah berstatus Lunas.');
+                    return $this->respondAfterUpdate(
+                        $request,
+                        'Transaksi ini sudah berstatus Lunas.',
+                        route('kasir.struk', $bookingCheck->booking_code)
+                    );
                 }
                 throw $e;
             }
 
-            return redirect()
-                ->route('kasir.struk', $bookingCheck->booking_code)
-                ->with('success', 'Pembayaran Lunas! Struk nota resmi siap dicetak atau dikirim ke WhatsApp pelanggan.')
-                ->with('receipt_payment', [
-                    'booking_code'    => $bookingCheck->booking_code,
-                    'payment_method'  => $method,
-                    'amount_received' => $received,
-                    'change_amount'   => $change,
-                ]);
+            session()->flash('receipt_payment', [
+                'booking_code'    => $bookingCheck->booking_code,
+                'payment_method'  => $method,
+                'amount_received' => $received,
+                'change_amount'   => $change,
+            ]);
+
+            return $this->respondAfterUpdate(
+                $request,
+                'Pembayaran Lunas! Struk nota resmi siap dicetak atau dikirim ke WhatsApp pelanggan.',
+                route('kasir.struk', $bookingCheck->booking_code)
+            );
         }
 
-        // 3. Geser langsung status tiket untuk tahap operasional lainnya
         DB::transaction(function () use ($bookingCheck, $newStatus, $request, $operatorId) {
             $lockedBooking = Booking::where('id', $bookingCheck->id)->lockForUpdate()->firstOrFail();
             $oldStatus     = $lockedBooking->status;
@@ -375,6 +423,7 @@ class StatusPengerjaanController extends Controller
             }
 
             $lockedBooking->save();
+            $this->posService->syncUnpaidTransactionTotal($lockedBooking);
 
             if ($oldStatus !== $newStatus) {
                 AuditLog::record(
@@ -390,15 +439,14 @@ class StatusPengerjaanController extends Controller
             }
         });
 
-        if ($newStatus === 'waiting_approval') {
-            return redirect()->back()->with('success', 'Unit dipindahkan ke kolom Butuh Konfirmasi! Silakan input part yang bermasalah atau hubungi WA pemilik.');
-        }
-
         if ($newStatus === 'waiting_payment' && $request->boolean('redirect_to_pos')) {
-            return redirect('/kasir/pembayaran?q=' . $bookingCheck->booking_code)
-                ->with('success', 'Pengerjaan selesai! Silakan cocokkan nominal SPK, panggil pelanggan via Mic / WA, lalu proses pembayaran.');
+            return $this->respondAfterUpdate(
+                $request,
+                'Pengerjaan selesai! Silakan cocokkan nominal SPK, panggil pelanggan via Mic / WA, lalu proses pembayaran.',
+                route('kasir.pembayaran', ['q' => $bookingCheck->booking_code])
+            );
         }
 
-        return redirect()->back()->with('success', 'Status kendaraan berhasil diperbarui!');
+        return $this->respondAfterUpdate($request, 'Status kendaraan berhasil diperbarui!');
     }
 }

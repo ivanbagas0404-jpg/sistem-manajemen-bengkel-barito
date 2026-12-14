@@ -10,6 +10,7 @@ use App\Models\Kendaraan;
 use App\Models\TipeKendaraan;
 use App\Models\User;
 use App\Services\AutomotiveAiSpecService;
+use App\Support\WorkshopPresenter;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -19,8 +20,8 @@ class KendaraanController extends Controller
     public function index(Request $request, AutomotiveAiSpecService $aiService)
     {
         $wheelFilter = (string) $request->query('roda', 'all');
-        $tipeFilter  = (string) $request->query('tipe_id', 'all');
-        $search      = trim((string) $request->query('search', ''));
+        $tipeFilter = (string) $request->query('tipe_id', 'all');
+        $search = trim((string) $request->query('search', ''));
 
         $query = Kendaraan::query()
             ->with(['user', 'tipeKendaraan'])
@@ -41,15 +42,15 @@ class KendaraanController extends Controller
             $query->where(function ($q) use ($search, $compactPlate) {
                 $term = '%' . $search . '%';
                 $q->where('plate_number', 'like', $term)
-                  ->orWhereRaw("REPLACE(plate_number, ' ', '') LIKE ?", ['%' . $compactPlate . '%'])
-                  ->orWhere('brand', 'like', $term)
-                  ->orWhere('vehicle_name', 'like', $term)
-                  ->orWhere('color', 'like', $term)
-                  ->orWhereHas('user', function ($uq) use ($term) {
-                      $uq->where('name', 'like', $term)
-                         ->orWhere('phone', 'like', $term)
-                         ->orWhere('email', 'like', $term);
-                  });
+                    ->orWhereRaw("REPLACE(plate_number, ' ', '') LIKE ?", ['%' . $compactPlate . '%'])
+                    ->orWhere('brand', 'like', $term)
+                    ->orWhere('vehicle_name', 'like', $term)
+                    ->orWhere('color', 'like', $term)
+                    ->orWhereHas('user', function ($uq) use ($term) {
+                        $uq->where('name', 'like', $term)
+                            ->orWhere('phone', 'like', $term)
+                            ->orWhere('email', 'like', $term);
+                    });
             });
         }
 
@@ -74,22 +75,29 @@ class KendaraanController extends Controller
             ->get(['id', 'name', 'email', 'phone', 'role']);
 
         $stats = [
-            'total'    => Kendaraan::count(),
-            'roda4'    => Kendaraan::where('jumlah_roda', 4)->count(),
-            'roda2'    => Kendaraan::where('jumlah_roda', 2)->count(),
+            'total' => Kendaraan::count(),
+            'roda4' => Kendaraan::where('jumlah_roda', 4)->count(),
+            'roda2' => Kendaraan::where('jumlah_roda', 2)->count(),
             'unmapped' => Kendaraan::whereNull('tipe_kendaraan_id')->count(),
-            'tipes'    => $tipeKendaraans->count(),
+            'tipes' => $tipeKendaraans->count(),
         ];
 
-        // Siapkan telemetri AI & arsitektur mesin 3D untuk setiap unit pelanggan
+        $telemetryCache = [];
+        $resolveTelemetry = function (Kendaraan $vehicle) use ($aiService, &$telemetryCache): array {
+            if (!isset($telemetryCache[$vehicle->id])) {
+                $telemetryCache[$vehicle->id] = $aiService->resolveShowroomTelemetry(
+                    (string) $vehicle->brand,
+                    (string) $vehicle->vehicle_name,
+                    (int) ($vehicle->jumlah_roda ?? 4),
+                    $vehicle->year
+                );
+            }
+            return $telemetryCache[$vehicle->id];
+        };
+
         $enrichedTelemetry = [];
         foreach ($kendaraans as $v) {
-            $enrichedTelemetry[$v->id] = $aiService->resolveShowroomTelemetry(
-                (string) $v->brand,
-                (string) $v->vehicle_name,
-                (int) ($v->jumlah_roda ?? 4),
-                $v->year
-            );
+            $enrichedTelemetry[$v->id] = $resolveTelemetry($v);
         }
 
         $showroomFleet = Kendaraan::with(['user', 'tipeKendaraan'])
@@ -97,59 +105,43 @@ class KendaraanController extends Controller
             ->latest('id')
             ->limit(30)
             ->get()
-            ->map(function ($v) use ($aiService) {
-                $aiSpec = $aiService->resolveShowroomTelemetry(
-                    (string) $v->brand,
-                    (string) $v->vehicle_name,
-                    (int) ($v->jumlah_roda ?? 4),
-                    $v->year
-                );
-
+            ->map(function (Kendaraan $v) use ($resolveTelemetry) {
+                $aiSpec = $resolveTelemetry($v);
                 $slug = $this->resolveModelSlug((string) $v->brand, (string) $v->vehicle_name);
-                $glbRelPath = "models/vehicles/{$slug}.glb";
-                $hasReal3d = file_exists(public_path($glbRelPath));
+                $modelUrl = $this->resolve3dAssetUrl($slug);
 
-                // Ekstrak preferensi velg & mesin custom jika pernah disimpan Super Admin
-                $rawNotes = (string) ($v->notes ?? '');
-                $velgStyle = 'OEM_TWO_TONE';
-                if (preg_match('/\[VELG:([A-Z0-9_]+)\]/', $rawNotes, $mVelg)) {
-                    $velgStyle = $mVelg[1];
-                }
-                $engineLayout = $aiSpec['engine_layout'] ?? (($v->jumlah_roda ?? 4) == 2 ? 'MOTO_SINGLE' : 'INLINE_4_NA');
-                if (preg_match('/\[ENGINE:([A-Z0-9_]+)\]/', $rawNotes, $mEng)) {
-                    $engineLayout = $mEng[1];
-                }
-                $cleanNotes = trim(preg_replace('/\[(VELG|ENGINE):[A-Z0-9_]+\]/', '', $rawNotes));
+                $defaultEngine = $aiSpec['engine_layout'] ?? (($v->jumlah_roda ?? 4) == 2 ? 'MOTO_SINGLE' : 'INLINE_4_NA');
+                $visualSpecs = WorkshopPresenter::extractVisualSpecs($v->notes, $defaultEngine);
 
                 return [
-                    'id'               => $v->id,
-                    'plate_number'     => $v->plate_number,
-                    'title'            => $v->display_title,
-                    'brand'            => strtoupper((string) $v->brand),
-                    'model'            => (string) $v->vehicle_name,
-                    'model_slug'       => $slug,
-                    'has_real_3d'      => $hasReal3d,
-                    'model_3d_url'     => $hasReal3d ? asset($glbRelPath) . '?v=' . filemtime(public_path($glbRelPath)) : null,
-                    'roda'             => (int) ($v->jumlah_roda ?? 4),
-                    'body_type'        => $aiSpec['body_type'] ?? ($v->tipeKendaraan?->nama_tipe ?: 'SUV'),
-                    'pos_tipe'         => $v->tipeKendaraan?->nama_tipe ?? 'Belum Dipetakan',
-                    'chassis_code'     => $aiSpec['chassis_code'] ?? 'OEM',
-                    'engine_code'      => $aiSpec['engine_code'] ?? 'OEM Engine',
-                    'engine_layout'    => $engineLayout,
-                    'velg_style'       => $velgStyle,
-                    'displacement'     => $aiSpec['displacement'] ?? '-',
-                    'oil_spec'         => $aiSpec['oil_spec'] ?? '5W-30 API SP',
+                    'id' => $v->id,
+                    'plate_number' => $v->plate_number,
+                    'title' => $v->display_title,
+                    'brand' => strtoupper((string) $v->brand),
+                    'model' => (string) $v->vehicle_name,
+                    'model_slug' => $slug,
+                    'has_real_3d' => $modelUrl !== null,
+                    'model_3d_url' => $modelUrl,
+                    'roda' => (int) ($v->jumlah_roda ?? 4),
+                    'body_type' => $aiSpec['body_type'] ?? ($v->tipeKendaraan?->nama_tipe ?: 'SUV'),
+                    'pos_tipe' => $v->tipeKendaraan?->nama_tipe ?? 'Belum Dipetakan',
+                    'chassis_code' => $aiSpec['chassis_code'] ?? 'OEM',
+                    'engine_code' => $aiSpec['engine_code'] ?? 'OEM Engine',
+                    'engine_layout' => $visualSpecs['engine_layout'],
+                    'velg_style' => $visualSpecs['velg_style'],
+                    'displacement' => $aiSpec['displacement'] ?? '-',
+                    'oil_spec' => $aiSpec['oil_spec'] ?? '5W-30 API SP',
                     'service_interval' => $aiSpec['service_interval'] ?? 'Servis berkala 10.000 km',
-                    'common_issues'    => $aiSpec['common_issues'] ?? '-',
-                    'year'             => $v->year ?: '2024',
-                    'fuel_type'        => $v->fuel_type ?: ($aiSpec['fuel_type'] ?? 'Bensin / Diesel'),
-                    'transmission'     => $v->transmission ?: ($aiSpec['transmission'] ?? 'Automatic'),
-                    'color'            => $v->color ?: 'Putih Solid (Super White)',
-                    'notes'            => $cleanNotes !== '' ? $cleanNotes : 'Standar Pabrikan OEM',
-                    'owner_name'       => $v->user?->name ?? 'Tanpa Pemilik',
-                    'owner_code'       => $v->user?->member_code ?? '#ABG-0000',
-                    'spk_count'        => (int) $v->bookings_count,
-                    'is_primary'       => (bool) $v->is_primary,
+                    'common_issues' => $aiSpec['common_issues'] ?? '-',
+                    'year' => $v->year ?: '2024',
+                    'fuel_type' => $v->fuel_type ?: ($aiSpec['fuel_type'] ?? 'Bensin / Diesel'),
+                    'transmission' => $v->transmission ?: ($aiSpec['transmission'] ?? 'Automatic'),
+                    'color' => $v->color ?: 'Putih Solid (Super White)',
+                    'notes' => $visualSpecs['clean_notes'] !== '' ? $visualSpecs['clean_notes'] : 'Standar Pabrikan OEM',
+                    'owner_name' => $v->user?->name ?? 'Tanpa Pemilik',
+                    'owner_code' => $v->user?->member_code ?? '#ABG-0000',
+                    'spk_count' => (int) $v->bookings_count,
+                    'is_primary' => (bool) $v->is_primary,
                 ];
             })->values();
 
@@ -223,19 +215,29 @@ class KendaraanController extends Controller
     public function upload3dModel(Request $request)
     {
         $request->validate([
-            'model_slug'    => ['required', 'string', 'max:120'],
+            'model_slug' => ['required', 'string', 'max:120'],
             'vehicle_label' => ['nullable', 'string', 'max:150'],
-            'glb_file'      => ['required', 'file', 'max:40960'], // Maks 40MB
+            'glb_file' => ['required', 'file', 'max:40960'],
         ]);
 
         $file = $request->file('glb_file');
-        $ext = strtolower($file->getClientOriginalExtension());
-        if (!in_array($ext, ['glb', 'gltf'], true)) {
-            return back()->with('error', 'Format file 3D harus berakhiran .glb (Binary glTF) agar mendukung tekstur & warna cat real-time.');
+        $ext = strtolower((string) $file->getClientOriginalExtension());
+        if ($ext !== 'glb') {
+            return back()->with('error', 'Format file 3D wajib biner .glb (Binary glTF 2.0) untuk keamanan dan dukungan tekstur real-time.');
         }
 
-        $slug = preg_replace('/[^a-z0-9\-]+/', '-', strtolower(trim($request->input('model_slug'))));
-        $slug = trim($slug, '-') ?: 'custom-vehicle';
+        $handle = fopen($file->getRealPath(), 'rb');
+        $magic = $handle ? fread($handle, 4) : '';
+        if ($handle) {
+            fclose($handle);
+        }
+
+        if ($magic !== 'glTF') {
+            return back()->with('error', 'File ditolak karena header biner bukan standar glTF 2.0 (.glb) yang valid.');
+        }
+
+        $slug = preg_replace('/[^a-z0-9\-]+/', '-', strtolower(trim((string) $request->input('model_slug'))));
+        $slug = trim((string) $slug, '-') ?: 'custom-vehicle';
 
         $dir = public_path('models/vehicles');
         if (!is_dir($dir)) {
@@ -273,19 +275,19 @@ class KendaraanController extends Controller
             }
 
             $payload = array_intersect_key([
-                'user_id'           => $data['user_id'],
-                'plate_number'      => $data['plate_number'],
-                'jumlah_roda'       => $data['jumlah_roda'],
+                'user_id' => $data['user_id'],
+                'plate_number' => $data['plate_number'],
+                'jumlah_roda' => $data['jumlah_roda'],
                 'tipe_kendaraan_id' => $data['tipe_kendaraan_id'] ?: null,
-                'brand'             => $data['brand'],
-                'vehicle_name'      => $data['vehicle_name'],
-                'vehicle_type'      => $data['vehicle_type'] ?: null,
-                'fuel_type'         => $data['fuel_type'] ?: null,
-                'transmission'      => $data['transmission'] ?: null,
-                'year'              => $data['year'] ?: null,
-                'color'             => $data['color'] ?: null,
-                'notes'             => $data['notes'] ?: null,
-                'is_primary'        => $isPrimary,
+                'brand' => $data['brand'],
+                'vehicle_name' => $data['vehicle_name'],
+                'vehicle_type' => $data['vehicle_type'] ?: null,
+                'fuel_type' => $data['fuel_type'] ?: null,
+                'transmission' => $data['transmission'] ?: null,
+                'year' => $data['year'] ?: null,
+                'color' => $data['color'] ?: null,
+                'notes' => $data['notes'] ?: null,
+                'is_primary' => $isPrimary,
             ], array_flip($columns));
 
             $created = Kendaraan::create($payload);
@@ -326,19 +328,19 @@ class KendaraanController extends Controller
             }
 
             $payload = array_intersect_key([
-                'user_id'           => $data['user_id'],
-                'plate_number'      => $data['plate_number'],
-                'jumlah_roda'       => $data['jumlah_roda'],
+                'user_id' => $data['user_id'],
+                'plate_number' => $data['plate_number'],
+                'jumlah_roda' => $data['jumlah_roda'],
                 'tipe_kendaraan_id' => $data['tipe_kendaraan_id'] ?: null,
-                'brand'             => $data['brand'],
-                'vehicle_name'      => $data['vehicle_name'],
-                'vehicle_type'      => $data['vehicle_type'] ?: null,
-                'fuel_type'         => $data['fuel_type'] ?: null,
-                'transmission'      => $data['transmission'] ?: null,
-                'year'              => $data['year'] ?: null,
-                'color'             => $data['color'] ?: null,
-                'notes'             => $data['notes'] ?: null,
-                'is_primary'        => $isPrimary,
+                'brand' => $data['brand'],
+                'vehicle_name' => $data['vehicle_name'],
+                'vehicle_type' => $data['vehicle_type'] ?: null,
+                'fuel_type' => $data['fuel_type'] ?: null,
+                'transmission' => $data['transmission'] ?: null,
+                'year' => $data['year'] ?: null,
+                'color' => $data['color'] ?: null,
+                'notes' => $data['notes'] ?: null,
+                'is_primary' => $isPrimary,
             ], array_flip($columns));
 
             $kendaraan->update($payload);
@@ -366,8 +368,8 @@ class KendaraanController extends Controller
 
         DB::transaction(function () use ($kendaraan) {
             $plate = $kendaraan->plate_number;
-            $id    = $kendaraan->id;
-            $snap  = $kendaraan->toArray();
+            $id = $kendaraan->id;
+            $snap = $kendaraan->toArray();
 
             $kendaraan->delete();
 
@@ -400,18 +402,19 @@ class KendaraanController extends Controller
                 $nominal = data_get($trx, 'total_bayar')
                     ?? data_get($trx, 'total_amount')
                     ?? data_get($trx, 'grand_total')
+                    ?? data_get($b, 'total_price')
                     ?? data_get($b, 'total_harga')
                     ?? 0;
 
                 return [
-                    'kode'        => data_get($b, 'kode_booking') ?? ('#BK-' . str_pad((string) $b->id, 4, '0', STR_PAD_LEFT)),
-                    'tanggal'     => data_get($b, 'tanggal_booking') ?? optional($b->created_at)->format('d M Y'),
-                    'jam'         => data_get($b, 'jam_booking') ?? '-',
-                    'keluhan'     => data_get($b, 'keluhan') ?? data_get($b, 'catatan') ?? 'Servis / Perawatan Rutin',
-                    'status'      => strtoupper((string) ($b->status ?? 'TERDAFTAR')),
+                    'kode' => data_get($b, 'booking_code') ?? data_get($b, 'kode_booking') ?? ('#BK-' . str_pad((string) $b->id, 4, '0', STR_PAD_LEFT)),
+                    'tanggal' => data_get($b, 'booking_date') ?? data_get($b, 'tanggal_booking') ?? optional($b->created_at)->format('d M Y'),
+                    'jam' => data_get($b, 'booking_time') ?? data_get($b, 'jam_booking') ?? '-',
+                    'keluhan' => data_get($b, 'complaint') ?? data_get($b, 'keluhan') ?? data_get($b, 'catatan') ?? 'Servis / Perawatan Rutin',
+                    'status' => strtoupper((string) ($b->status ?? 'TERDAFTAR')),
                     'nominal_fmt' => 'Rp ' . number_format((float) $nominal, 0, ',', '.'),
-                    'pay_status'  => strtoupper((string) (data_get($trx, 'payment_status') ?? data_get($trx, 'status') ?? 'PENDING')),
-                    'invoice'     => data_get($trx, 'invoice_number') ?? data_get($trx, 'kode_transaksi') ?? '-',
+                    'pay_status' => strtoupper((string) (data_get($trx, 'payment_status') ?? data_get($trx, 'status') ?? 'PENDING')),
+                    'invoice' => data_get($trx, 'invoice_number') ?? data_get($trx, 'kode_transaksi') ?? '-',
                 ];
             });
 
@@ -425,12 +428,12 @@ class KendaraanController extends Controller
         return response()->json([
             'vehicle' => [
                 'plate_number' => $kendaraan->plate_number,
-                'title'        => $kendaraan->display_title,
-                'roda'         => 'Roda ' . ($kendaraan->jumlah_roda ?? 4),
-                'owner'        => $kendaraan->user?->name ?? 'Tanpa Pemilik',
-                'owner_code'   => $kendaraan->user?->member_code ?? '',
-                'tipe'         => $kendaraan->tipeKendaraan?->nama_tipe ?? 'Belum Dipetakan',
-                'year_color'   => !empty($specs) ? implode(' • ', $specs) : 'Spesifikasi Standar',
+                'title' => $kendaraan->display_title,
+                'roda' => 'Roda ' . ($kendaraan->jumlah_roda ?? 4),
+                'owner' => $kendaraan->user?->name ?? 'Tanpa Pemilik',
+                'owner_code' => $kendaraan->user?->member_code ?? '',
+                'tipe' => $kendaraan->tipeKendaraan?->nama_tipe ?? 'Belum Dipetakan',
+                'year_color' => !empty($specs) ? implode(' • ', $specs) : 'Spesifikasi Standar',
             ],
             'bookings' => $bookings,
         ]);
@@ -478,15 +481,15 @@ class KendaraanController extends Controller
         }
 
         $keywordsMap = [
-            'suv'       => ['fortuner', 'pajero', 'cr-v', 'hr-v', 'br-v', 'rush', 'terios', 'raize', 'rocky', 'xl7', 'x-trail', 'cx-5', 'palisade', 'santa fe', 'creta', 'almaz', 'wrangler', 'jimny', 'land cruiser'],
-            'mpv'       => ['innova', 'avanza', 'veloz', 'xenia', 'xpander', 'ertiga', 'mobilio', 'alphard', 'vellfire', 'voxy', 'freed', 'livina', 'serena', 'panther', 'stargazer', 'confero', 'cortez', 'calya', 'sigra'],
+            'suv' => ['fortuner', 'pajero', 'cr-v', 'hr-v', 'br-v', 'rush', 'terios', 'raize', 'rocky', 'xl7', 'x-trail', 'cx-5', 'palisade', 'santa fe', 'creta', 'almaz', 'wrangler', 'jimny', 'land cruiser'],
+            'mpv' => ['innova', 'avanza', 'veloz', 'xenia', 'xpander', 'ertiga', 'mobilio', 'alphard', 'vellfire', 'voxy', 'freed', 'livina', 'serena', 'panther', 'stargazer', 'confero', 'cortez', 'calya', 'sigra'],
             'hatchback' => ['brio', 'jazz', 'yaris', 'agya', 'ayla', 'swift', 'baleno', 'mazda 2', 'mazda 3', 'city hatchback', 'march', 'mirage', 'golf', 'cooper'],
-            'lcgc'      => ['brio satya', 'agya', 'ayla', 'calya', 'sigra', 'karimun', 'datsun go', 's-presso'],
-            'sedan'     => ['civic', 'accord', 'camry', 'corolla', 'vios', 'city sedan', 'altis', '320i', '330i', 'c200', 'c300', 'e200', 'lancer', 'galant'],
-            'pick up'   => ['hilux', 'triton', 'l300', 'gran max', 'carry', 'traga', 'navara', 'ranger'],
-            'matic'     => ['scoopy', 'vario', 'beat', 'pcx', 'adv', 'stylo', 'nmax', 'aerox', 'fazzio', 'filano', 'mio', 'lexi', 'vespa', 'burgman'],
-            'sport'     => ['cbr', 'r15', 'r25', 'mt-15', 'mt-25', 'ninja', 'zx-25r', 'gsx', 'vixion', 'tiger', 'rx-king', 'duke'],
-            'bebek'     => ['supra', 'revo', 'astrea', 'mx king', 'jupiter', 'satria', 'shogun', 'smash'],
+            'lcgc' => ['brio satya', 'agya', 'ayla', 'calya', 'sigra', 'karimun', 'datsun go', 's-presso'],
+            'sedan' => ['civic', 'accord', 'camry', 'corolla', 'vios', 'city sedan', 'altis', '320i', '330i', 'c200', 'c300', 'e200', 'lancer', 'galant'],
+            'pick up' => ['hilux', 'triton', 'l300', 'gran max', 'carry', 'traga', 'navara', 'ranger'],
+            'matic' => ['scoopy', 'vario', 'beat', 'pcx', 'adv', 'stylo', 'nmax', 'aerox', 'fazzio', 'filano', 'mio', 'lexi', 'vespa', 'burgman'],
+            'sport' => ['cbr', 'r15', 'r25', 'mt-15', 'mt-25', 'ninja', 'zx-25r', 'gsx', 'vixion', 'tiger', 'rx-king', 'duke'],
+            'bebek' => ['supra', 'revo', 'astrea', 'mx king', 'jupiter', 'satria', 'shogun', 'smash'],
         ];
 
         $mappedCount = 0;
@@ -547,129 +550,70 @@ class KendaraanController extends Controller
 
     public function storeTipe(Request $request)
     {
-        $validated = $request->validate([
-            'nama_tipe'   => ['required', 'string', 'max:100'],
-            'jumlah_roda' => ['required', 'in:2,4'],
-        ]);
-
-        $exists = TipeKendaraan::where('jumlah_roda', (int) $validated['jumlah_roda'])
-            ->whereRaw('LOWER(nama_tipe) = ?', [strtolower(trim($validated['nama_tipe']))])
-            ->exists();
-
-        if ($exists) {
-            return back()->with('error', "Tipe '{$validated['nama_tipe']}' untuk Roda {$validated['jumlah_roda']} sudah terdaftar.");
-        }
-
-        DB::transaction(function () use ($validated) {
-            $tipe = TipeKendaraan::create([
-                'nama_tipe'   => trim($validated['nama_tipe']),
-                'jumlah_roda' => (int) $validated['jumlah_roda'],
-            ]);
-
-            AuditLog::record(
-                'CREATE_VEHICLE_TYPE',
-                'TipeKendaraan',
-                $tipe->id,
-                $tipe->nama_tipe,
-                null,
-                $tipe->toArray(),
-                'Penambahan Master Tipe Kendaraan oleh Super Admin'
-            );
-        });
-
-        return back()->with('success', "Master Tipe '{$validated['nama_tipe']}' berhasil ditambahkan.");
+        return app(TipeKendaraanController::class)->store($request);
     }
 
     public function updateTipe(Request $request, TipeKendaraan $tipeKendaraan)
     {
-        $validated = $request->validate([
-            'nama_tipe'   => ['required', 'string', 'max:100'],
-            'jumlah_roda' => ['required', 'in:2,4'],
-        ]);
-
-        DB::transaction(function () use ($tipeKendaraan, $validated) {
-            $old = $tipeKendaraan->only(['nama_tipe', 'jumlah_roda']);
-            $tipeKendaraan->update([
-                'nama_tipe'   => trim($validated['nama_tipe']),
-                'jumlah_roda' => (int) $validated['jumlah_roda'],
-            ]);
-
-            AuditLog::record(
-                'UPDATE_VEHICLE_TYPE',
-                'TipeKendaraan',
-                $tipeKendaraan->id,
-                $tipeKendaraan->nama_tipe,
-                $old,
-                $tipeKendaraan->only(['nama_tipe', 'jumlah_roda']),
-                'Pembaruan Master Tipe Kendaraan'
-            );
-        });
-
-        return back()->with('success', "Master Tipe '{$tipeKendaraan->nama_tipe}' berhasil diperbarui.");
+        return app(TipeKendaraanController::class)->update($request, $tipeKendaraan);
     }
 
     public function destroyTipe(TipeKendaraan $tipeKendaraan)
     {
-        if ($tipeKendaraan->kendaraans()->exists()) {
-            return back()->with('error', "Tipe '{$tipeKendaraan->nama_tipe}' masih digunakan oleh unit kendaraan aktif.");
-        }
-
-        if (method_exists($tipeKendaraan, 'layanans') && $tipeKendaraan->layanans()->exists()) {
-            return back()->with('error', "Tipe '{$tipeKendaraan->nama_tipe}' masih terikat dengan matriks tarif layanan.");
-        }
-
-        DB::transaction(function () use ($tipeKendaraan) {
-            $name = $tipeKendaraan->nama_tipe;
-            $id   = $tipeKendaraan->id;
-            $tipeKendaraan->delete();
-
-            AuditLog::record(
-                'DELETE_VEHICLE_TYPE',
-                'TipeKendaraan',
-                $id,
-                $name,
-                ['nama_tipe' => $name],
-                null,
-                'Penghapusan Master Tipe Kendaraan yang tidak terpakai'
-            );
-        });
-
-        return back()->with('success', 'Master Tipe Kendaraan berhasil dihapus.');
+        return app(TipeKendaraanController::class)->destroy($tipeKendaraan);
     }
 
     public function seedStandardTipes()
     {
-        $presets = [
-            ['nama_tipe' => 'SUV', 'jumlah_roda' => 4],
-            ['nama_tipe' => 'MPV', 'jumlah_roda' => 4],
-            ['nama_tipe' => 'Hatchback / LCGC', 'jumlah_roda' => 4],
-            ['nama_tipe' => 'Sedan / Coupe', 'jumlah_roda' => 4],
-            ['nama_tipe' => 'Pick Up / Double Cabin', 'jumlah_roda' => 4],
-            ['nama_tipe' => 'Matic / Motor Umum', 'jumlah_roda' => 2],
-            ['nama_tipe' => 'Sport / Naked / Trail', 'jumlah_roda' => 2],
-            ['nama_tipe' => 'Bebek / Cub', 'jumlah_roda' => 2],
-            ['nama_tipe' => 'Big Bike / Moge (>250cc)', 'jumlah_roda' => 2],
-        ];
+        return app(TipeKendaraanController::class)->seedStandards();
+    }
 
-        $added = 0;
-        DB::transaction(function () use ($presets, &$added) {
-            foreach ($presets as $p) {
-                $exists = TipeKendaraan::where('jumlah_roda', $p['jumlah_roda'])
-                    ->whereRaw('LOWER(nama_tipe) = ?', [strtolower($p['nama_tipe'])])
-                    ->exists();
+    public function quickVisualSync(Request $request, Kendaraan $kendaraan)
+    {
+        $validated = $request->validate([
+            'color' => ['nullable', 'string', 'max:80'],
+            'velg_style' => ['nullable', 'string', 'max:50'],
+            'engine_layout' => ['nullable', 'string', 'max:50'],
+            'fuel_type' => ['nullable', 'string', 'max:50'],
+            'transmission' => ['nullable', 'string', 'max:50'],
+        ]);
 
-                if (!$exists) {
-                    TipeKendaraan::create($p);
-                    $added++;
-                }
-            }
-        });
+        $columns = Schema::getColumnListing('kendaraans');
+        $oldSnapshot = $kendaraan->only(['color', 'fuel_type', 'transmission', 'notes']);
+        $mergedNotes = WorkshopPresenter::composeNotesWithVisualSpecs(
+            $kendaraan->notes,
+            $validated['velg_style'] ?? null,
+            $validated['engine_layout'] ?? null
+        );
 
-        if ($added === 0) {
-            return back()->with('success', 'Seluruh preset standar Master Tipe R4 & R2 sudah tersedia lengkap.');
-        }
+        $payload = array_intersect_key([
+            'color' => $validated['color'] ?: $kendaraan->color,
+            'fuel_type' => $validated['fuel_type'] ?: $kendaraan->fuel_type,
+            'transmission' => $validated['transmission'] ?: $kendaraan->transmission,
+            'notes' => $mergedNotes,
+        ], array_flip($columns));
 
-        return back()->with('success', "Berhasil menambahkan {$added} Master Tipe standar R4 & R2. Klik tombol Auto-Map untuk memetakan unit secara otomatis.");
+        $kendaraan->update($payload);
+
+        AuditLog::record(
+            'SYNC_VEHICLE_VISUAL_SPEC',
+            'Kendaraan',
+            $kendaraan->id,
+            $kendaraan->plate_number,
+            $oldSnapshot,
+            $payload,
+            'Kalibrasi warna cat, velg & spesifikasi mesin unit pelanggan oleh Super Admin'
+        );
+
+        return response()->json([
+            'ok' => true,
+            'message' => "Warna, velg & mesin unit {$kendaraan->plate_number} berhasil diperbarui dan disinkronkan!",
+            'color' => $kendaraan->color,
+            'fuel_type' => $kendaraan->fuel_type,
+            'transmission' => $kendaraan->transmission,
+            'velg_style' => $validated['velg_style'] ?? 'OEM_TWO_TONE',
+            'engine_layout' => $validated['engine_layout'] ?? 'INLINE_4_NA',
+        ]);
     }
 
     private function resolveModelSlug(string $brand, string $model): string
@@ -689,59 +633,18 @@ class KendaraanController extends Controller
         if (str_contains($raw, 'scoopy')) return 'scoopy';
 
         $slug = preg_replace('/[^a-z0-9]+/', '-', $raw);
-        return trim($slug, '-') ?: 'default';
+        return trim((string) $slug, '-') ?: 'default';
     }
 
-    public function quickVisualSync(Request $request, Kendaraan $kendaraan)
+    private function resolve3dAssetUrl(string $slug): ?string
     {
-        $validated = $request->validate([
-            'color'         => ['nullable', 'string', 'max:80'],
-            'velg_style'    => ['nullable', 'string', 'max:50'],
-            'engine_layout' => ['nullable', 'string', 'max:50'],
-            'fuel_type'     => ['nullable', 'string', 'max:50'],
-            'transmission'  => ['nullable', 'string', 'max:50'],
-        ]);
+        $relPath = "models/vehicles/{$slug}.glb";
+        $fullPath = public_path($relPath);
 
-        $columns = Schema::getColumnListing('kendaraans');
-        $oldSnapshot = $kendaraan->only(['color', 'fuel_type', 'transmission', 'notes']);
-
-        $baseNotes = trim((string) preg_replace('/\[(VELG|ENGINE):[A-Z0-9_]+\]/', '', (string) ($kendaraan->notes ?? '')));
-        $tags = [];
-        if (!empty($validated['velg_style'])) {
-            $tags[] = '[VELG:' . strtoupper(preg_replace('/[^A-Z0-9_]/i', '', $validated['velg_style'])) . ']';
+        if (!is_file($fullPath)) {
+            return null;
         }
-        if (!empty($validated['engine_layout'])) {
-            $tags[] = '[ENGINE:' . strtoupper(preg_replace('/[^A-Z0-9_]/i', '', $validated['engine_layout'])) . ']';
-        }
-        $mergedNotes = trim($baseNotes . ' ' . implode(' ', $tags));
 
-        $payload = array_intersect_key([
-            'color'        => $validated['color'] ?: $kendaraan->color,
-            'fuel_type'    => $validated['fuel_type'] ?: $kendaraan->fuel_type,
-            'transmission' => $validated['transmission'] ?: $kendaraan->transmission,
-            'notes'        => $mergedNotes !== '' ? $mergedNotes : null,
-        ], array_flip($columns));
-
-        $kendaraan->update($payload);
-
-        AuditLog::record(
-            'SYNC_VEHICLE_VISUAL_SPEC',
-            'Kendaraan',
-            $kendaraan->id,
-            $kendaraan->plate_number,
-            $oldSnapshot,
-            $payload,
-            'Kalibrasi warna cat, velg & spesifikasi mesin unit pelanggan oleh Super Admin'
-        );
-
-        return response()->json([
-            'ok'            => true,
-            'message'       => "Warna, velg & mesin unit {$kendaraan->plate_number} berhasil diperbarui dan disinkronkan!",
-            'color'         => $kendaraan->color,
-            'fuel_type'     => $kendaraan->fuel_type,
-            'transmission'  => $kendaraan->transmission,
-            'velg_style'    => $validated['velg_style'] ?? 'OEM_TWO_TONE',
-            'engine_layout' => $validated['engine_layout'] ?? 'INLINE_4_NA',
-        ]);
+        return asset($relPath) . '?v=' . filemtime($fullPath);
     }
 }

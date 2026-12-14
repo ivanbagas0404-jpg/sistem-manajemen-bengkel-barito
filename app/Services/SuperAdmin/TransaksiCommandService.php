@@ -6,6 +6,7 @@ use App\Models\AuditLog;
 use App\Models\Transaksi;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use RuntimeException;
@@ -21,34 +22,61 @@ class TransaksiCommandService
             ?? Auth::id();
     }
 
+    private function computeTodayAndGlobalStats(): array
+    {
+        $nowWib   = Carbon::now(self::TZ);
+        $appTz    = config('app.timezone', 'UTC');
+        $startUtc = $nowWib->copy()->startOfDay()->setTimezone($appTz);
+        $endUtc   = $nowWib->copy()->endOfDay()->setTimezone($appTz);
+
+        $paidCond = "(payment_status = 'paid' OR (paid_at IS NOT NULL AND (payment_status IS NULL OR payment_status NOT IN ('rejected', 'pending_verification'))))";
+        $nomExpr  = "COALESCE(NULLIF(total_amount, 0), subtotal, 0)";
+
+        $todayAgg = Transaksi::whereBetween('created_at', [$startUtc, $endUtc])
+            ->selectRaw("
+                COALESCE(SUM(CASE WHEN {$paidCond} THEN {$nomExpr} ELSE 0 END), 0) as omzet_hari_ini,
+                COALESCE(SUM(CASE WHEN {$paidCond} AND LOWER(COALESCE(payment_method, 'cash')) = 'cash' THEN {$nomExpr} ELSE 0 END), 0) as omzet_cash,
+                COALESCE(SUM(CASE WHEN {$paidCond} AND LOWER(COALESCE(payment_method, 'cash')) != 'cash' THEN {$nomExpr} ELSE 0 END), 0) as omzet_noncash,
+                COALESCE(SUM(CASE WHEN {$paidCond} THEN 1 ELSE 0 END), 0) as jumlah_lunas
+            ")
+            ->first();
+
+        $globalAgg = Transaksi::selectRaw("
+                COALESCE(SUM(CASE WHEN payment_status = 'pending_verification' THEN 1 ELSE 0 END), 0) as pending_count,
+                COALESCE(SUM(CASE WHEN is_locked = 1 THEN 1 ELSE 0 END), 0) as count_locked,
+                COALESCE(SUM(CASE WHEN is_locked = 0 THEN 1 ELSE 0 END), 0) as count_unlocked,
+                COALESCE(SUM(CASE WHEN payment_status = 'rejected' THEN 1 ELSE 0 END), 0) as count_rejected
+            ")
+            ->first();
+
+        return [
+            'omzetHariIni'        => (int) ($todayAgg->omzet_hari_ini ?? 0),
+            'omzetCashHariIni'    => (int) ($todayAgg->omzet_cash ?? 0),
+            'omzetNonCashHariIni' => (int) ($todayAgg->omzet_noncash ?? 0),
+            'jumlahLunasHariIni'  => (int) ($todayAgg->jumlah_lunas ?? 0),
+            'pendingCount'        => (int) ($globalAgg->pending_count ?? 0),
+            'countLocked'         => (int) ($globalAgg->count_locked ?? 0),
+            'countUnlocked'       => (int) ($globalAgg->count_unlocked ?? 0),
+            'countRejected'       => (int) ($globalAgg->count_rejected ?? 0),
+        ];
+    }
+
     public function getPagePayload(array $filters): array
     {
-        $today = Carbon::today(self::TZ);
-
-        // 1. Antrean Prioritas Verifikasi Bukti Transfer / QRIS
         $pendingQueue = Transaksi::with([
-                'booking.vehicle',
-                'booking.user',
-                'booking.approvedItems',
-                'user',
+                'booking:id,booking_code,booking_type,user_id,kendaraan_id,total_price',
+                'booking.vehicle:id,plate_number,vehicle_name',
+                'booking.user:id,name,phone',
+                'booking.approvedItems:id,booking_id,item_name,agreed_price',
+                'user:id,name',
             ])
             ->where('payment_status', 'pending_verification')
             ->orderBy('updated_at', 'asc')
             ->get();
 
-        // 2. KPI Agregasi Real-Time
-        $allToday = Transaksi::with('booking')->whereDate('created_at', $today)->get();
-        $paidToday = $allToday->filter(fn (Transaksi $t) => $t->effective_payment_status === 'paid');
+        $stats = $this->computeTodayAndGlobalStats();
 
-        $omzetHariIni = $paidToday->sum(fn (Transaksi $t) => $t->effective_total);
-        $omzetCashHariIni = $paidToday
-            ->filter(fn (Transaksi $t) => strtolower((string) $t->payment_method) === 'cash')
-            ->sum(fn (Transaksi $t) => $t->effective_total);
-        $omzetNonCashHariIni = $paidToday
-            ->filter(fn (Transaksi $t) => strtolower((string) $t->payment_method) !== 'cash')
-            ->sum(fn (Transaksi $t) => $t->effective_total);
-
-        $totalOmzetTerfilter = (clone Transaksi::query()->filter($filters))
+        $totalOmzetTerfilter = (int) (clone Transaksi::query()->filter($filters))
             ->where(function ($q) {
                 $q->where('payment_status', 'paid')
                     ->orWhere(function ($legacy) {
@@ -56,20 +84,17 @@ class TransaksiCommandService
                             ->whereNotIn('payment_status', ['rejected', 'pending_verification']);
                     });
             })
-            ->sum('total_amount');
+            ->selectRaw('COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), subtotal, 0)), 0) as agg_total')
+            ->value('agg_total');
 
-        $countLocked = Transaksi::where('is_locked', true)->count();
-        $countUnlocked = Transaksi::where('is_locked', false)->count();
-        $countRejected = Transaksi::where('payment_status', 'rejected')->count();
-
-        // 3. Ledger Paginated
         $transaksis = Transaksi::with([
-                'booking.vehicle',
-                'booking.user',
-                'booking.approvedItems',
-                'user',
-                'verifier',
-                'unlocker',
+                'booking:id,booking_code,booking_type,user_id,kendaraan_id,total_price',
+                'booking.vehicle:id,plate_number,vehicle_name',
+                'booking.user:id,name,phone',
+                'booking.approvedItems:id,booking_id,item_name,agreed_price',
+                'user:id,name',
+                'verifier:id,name',
+                'unlocker:id,name',
             ])
             ->filter($filters)
             ->orderByRaw("CASE payment_status WHEN 'pending_verification' THEN 1 WHEN 'rejected' THEN 2 WHEN 'unpaid' THEN 3 ELSE 4 END")
@@ -81,35 +106,35 @@ class TransaksiCommandService
             'filters'             => $filters,
             'pendingQueue'        => $pendingQueue,
             'transaksis'          => $transaksis,
-            'omzetHariIni'        => $omzetHariIni,
-            'omzetCashHariIni'    => $omzetCashHariIni,
-            'omzetNonCashHariIni' => $omzetNonCashHariIni,
-            'totalOmzetTerfilter' => (int) $totalOmzetTerfilter,
-            'jumlahLunasHariIni'  => $paidToday->count(),
+            'omzetHariIni'        => $stats['omzetHariIni'],
+            'omzetCashHariIni'    => $stats['omzetCashHariIni'],
+            'omzetNonCashHariIni' => $stats['omzetNonCashHariIni'],
+            'totalOmzetTerfilter' => $totalOmzetTerfilter,
+            'jumlahLunasHariIni'  => $stats['jumlahLunasHariIni'],
             'pendingCount'        => $pendingQueue->count(),
-            'countLocked'         => $countLocked,
-            'countUnlocked'       => $countUnlocked,
-            'countRejected'       => $countRejected,
+            'countLocked'         => $stats['countLocked'],
+            'countUnlocked'       => $stats['countUnlocked'],
+            'countRejected'       => $stats['countRejected'],
         ];
     }
 
     public function buildLiveTelemetry(array $filters): array
     {
-        $payload = $this->getPagePayload($filters);
+        $stats     = $this->computeTodayAndGlobalStats();
         $latestSig = Transaksi::max('updated_at');
 
         return [
-            'status'                 => 'ok',
-            'synced_at'              => now(self::TZ)->format('H:i:s') . ' WIB',
-            'signature'              => md5(($latestSig ? (string) $latestSig : '0') . '|' . $payload['pendingCount'] . '|' . $payload['countUnlocked'] . '|' . $payload['omzetHariIni']),
-            'omzet_hari_ini_fmt'     => 'Rp ' . number_format($payload['omzetHariIni'], 0, ',', '.'),
-            'omzet_cash_fmt'         => 'Rp ' . number_format($payload['omzetCashHariIni'], 0, ',', '.'),
-            'omzet_noncash_fmt'      => 'Rp ' . number_format($payload['omzetNonCashHariIni'], 0, ',', '.'),
-            'jumlah_lunas_hari_ini'  => $payload['jumlahLunasHariIni'],
-            'pending_count'          => $payload['pendingCount'],
-            'count_locked'           => $payload['countLocked'],
-            'count_unlocked'         => $payload['countUnlocked'],
-            'count_rejected'         => $payload['countRejected'],
+            'status'                => 'ok',
+            'synced_at'             => now(self::TZ)->format('H:i:s') . ' WIB',
+            'signature'             => md5(($latestSig ? (string) $latestSig : '0') . '|' . $stats['pendingCount'] . '|' . $stats['countUnlocked'] . '|' . $stats['omzetHariIni']),
+            'omzet_hari_ini_fmt'    => 'Rp ' . number_format($stats['omzetHariIni'], 0, ',', '.'),
+            'omzet_cash_fmt'        => 'Rp ' . number_format($stats['omzetCashHariIni'], 0, ',', '.'),
+            'omzet_noncash_fmt'     => 'Rp ' . number_format($stats['omzetNonCashHariIni'], 0, ',', '.'),
+            'jumlah_lunas_hari_ini' => $stats['jumlahLunasHariIni'],
+            'pending_count'         => $stats['pendingCount'],
+            'count_locked'          => $stats['countLocked'],
+            'count_unlocked'        => $stats['countUnlocked'],
+            'count_rejected'        => $stats['countRejected'],
         ];
     }
 
@@ -126,8 +151,10 @@ class TransaksiCommandService
         ]);
 
         $auditHistory = [];
-        if (Schema::hasTable('audit_logs')) {
-            $auditHistory = AuditLog::with('user')
+        $hasAudit     = Cache::rememberForever('schema_has_audit_logs_v1', fn () => Schema::hasTable('audit_logs'));
+
+        if ($hasAudit) {
+            $auditHistory = AuditLog::with('user:id,name')
                 ->where(function ($q) use ($transaksi) {
                     $q->where(function ($sub) use ($transaksi) {
                         $sub->where('target_type', 'Transaksi')
@@ -157,11 +184,11 @@ class TransaksiCommandService
                 ->all();
         }
 
-        $booking = $transaksi->booking;
-        $veh = $booking?->vehicle;
+        $booking  = $transaksi->booking;
+        $veh      = $booking?->vehicle;
         $customer = $booking?->user ?? $transaksi->user;
 
-        $snapshotItems = is_array($transaksi->items) ? $transaksi->items : [];
+        $snapshotItems    = is_array($transaksi->items) ? $transaksi->items : [];
         $liveBookingItems = $booking
             ? $booking->items->map(fn ($i) => [
                 'item_name'       => $i->item_name,
@@ -173,83 +200,82 @@ class TransaksiCommandService
             : [];
 
         $bookingTotal = (int) ($booking->total_price ?? 0);
-        $trxTotal = $transaksi->effective_total;
+        $trxTotal     = $transaksi->effective_total;
 
         return [
-            'id'                     => $transaksi->id,
-            'invoice_number'         => $transaksi->invoice_number,
-            'booking_code'           => $booking->booking_code ?? '-',
-            'booking_type'           => $booking->booking_type ?? '-',
-            'booking_status'         => $booking->status ?? '-',
-            'customer_name'          => $customer->name ?? 'Pelanggan Walk-In',
-            'customer_phone'         => $customer->phone ?? '-',
-            'vehicle_plate'          => strtoupper((string) ($veh->plate_number ?? '-')),
-            'vehicle_name'           => $veh->vehicle_name ?? '-',
-            'payment_method'         => strtoupper((string) ($transaksi->payment_method ?? 'CASH')),
-            'payment_method_raw'     => strtolower((string) ($transaksi->payment_method ?? 'cash')),
-            'payment_status'         => $transaksi->effective_payment_status,
-            'sender_name'            => $transaksi->sender_name ?? '-',
-            'rejection_reason'       => $transaksi->rejection_reason,
-            'payment_proof_url'      => $transaksi->payment_proof_url,
-            'subtotal'               => (int) $transaksi->subtotal,
-            'tax_amount'             => (int) $transaksi->tax_amount,
-            'total_amount'           => $trxTotal,
-            'amount_received'        => (int) $transaksi->amount_received,
-            'change_amount'          => (int) $transaksi->change_amount,
-            'booking_total_price'    => $bookingTotal,
-            'has_sync_variance'      => ($booking !== null && $bookingTotal > 0 && $bookingTotal !== $trxTotal),
-            'is_locked'              => (bool) ($transaksi->is_locked ?? true),
-            'unlock_reason'          => $transaksi->unlock_reason,
-            'unlocker_name'          => $transaksi->unlocker->name ?? null,
-            'verifier_name'          => $transaksi->verifier->name ?? null,
-            'verified_at'            => $transaksi->verified_at ? $transaksi->verified_at->timezone(self::TZ)->format('d M Y H:i') . ' WIB' : null,
-            'paid_at'                => $transaksi->paid_at ? $transaksi->paid_at->timezone(self::TZ)->format('d M Y H:i') . ' WIB' : null,
-            'created_at'             => optional($transaksi->created_at)->timezone(self::TZ)->format('d M Y H:i') . ' WIB',
-            'snapshot_items'         => $snapshotItems,
-            'live_booking_items'     => $liveBookingItems,
-            'audit_history'          => $auditHistory,
-
-            // =========================================================================
-            // <<< PERUBAHAN DI SINI (Baris 213 — di dalam method buildForensicDetail)
-            // Sebelumnya: route('kasir.transaksi.struk', $booking->booking_code)
-            // Sekarang  : route('superadmin.transaksi.struk', $booking->booking_code)
-            // =========================================================================
-            'struk_url'              => $booking?->booking_code ? route('superadmin.transaksi.struk', $booking->booking_code) : null,
+            'id'                  => $transaksi->id,
+            'invoice_number'      => $transaksi->invoice_number,
+            'booking_code'        => $booking->booking_code ?? '-',
+            'booking_type'        => $booking->booking_type ?? '-',
+            'booking_status'      => $booking->status ?? '-',
+            'customer_name'       => $customer->name ?? 'Pelanggan Walk-In',
+            'customer_phone'      => $customer->phone ?? '-',
+            'vehicle_plate'       => strtoupper((string) ($veh->plate_number ?? '-')),
+            'vehicle_name'        => $veh->vehicle_name ?? '-',
+            'payment_method'      => strtoupper((string) ($transaksi->payment_method ?? 'CASH')),
+            'payment_method_raw'  => strtolower((string) ($transaksi->payment_method ?? 'cash')),
+            'payment_status'      => $transaksi->effective_payment_status,
+            'sender_name'         => $transaksi->sender_name ?? '-',
+            'rejection_reason'    => $transaksi->rejection_reason,
+            'payment_proof_url'   => $transaksi->payment_proof_url,
+            'subtotal'            => (int) $transaksi->subtotal,
+            'tax_amount'          => (int) $transaksi->tax_amount,
+            'total_amount'        => $trxTotal,
+            'amount_received'     => (int) $transaksi->amount_received,
+            'change_amount'       => (int) $transaksi->change_amount,
+            'booking_total_price' => $bookingTotal,
+            'has_sync_variance'   => ($booking !== null && $bookingTotal > 0 && $bookingTotal !== $trxTotal),
+            'is_locked'           => (bool) ($transaksi->is_locked ?? true),
+            'unlock_reason'       => $transaksi->unlock_reason,
+            'unlocker_name'       => $transaksi->unlocker->name ?? null,
+            'verifier_name'       => $transaksi->verifier->name ?? null,
+            'verified_at'         => $transaksi->verified_at ? $transaksi->verified_at->timezone(self::TZ)->format('d M Y H:i') . ' WIB' : null,
+            'paid_at'             => $transaksi->paid_at ? $transaksi->paid_at->timezone(self::TZ)->format('d M Y H:i') . ' WIB' : null,
+            'created_at'          => optional($transaksi->created_at)->timezone(self::TZ)->format('d M Y H:i') . ' WIB',
+            'snapshot_items'      => $snapshotItems,
+            'live_booking_items'  => $liveBookingItems,
+            'audit_history'       => $auditHistory,
+            'struk_url'           => $booking?->booking_code ? route('superadmin.transaksi.struk', $booking->booking_code) : null,
         ];
     }
 
     public function verifyPayment(Transaksi $transaksi, ?string $note = null): Transaksi
     {
-        return DB::transaction(function () use ($transaksi, $note) {
-            $actorId = $this->resolveActorId();
+        $updated = DB::transaction(function () use ($transaksi, $note) {
+            $lockedTrx = Transaksi::with('booking')->where('id', $transaksi->id)->lockForUpdate()->firstOrFail();
+            $actorId   = $this->resolveActorId();
             $oldValues = [
-                'payment_status'   => $transaksi->effective_payment_status,
-                'total_amount'     => $transaksi->effective_total,
-                'amount_received'  => (int) $transaksi->amount_received,
-                'is_locked'        => (bool) $transaksi->is_locked,
+                'payment_status'  => $lockedTrx->effective_payment_status,
+                'total_amount'    => $lockedTrx->effective_total,
+                'amount_received' => (int) $lockedTrx->amount_received,
+                'is_locked'       => (bool) $lockedTrx->is_locked,
             ];
 
-            $finalTotal = $transaksi->effective_total;
-            $received = (int) $transaksi->amount_received > 0 ? (int) $transaksi->amount_received : $finalTotal;
+            $finalTotal = $lockedTrx->effective_total;
+            if ($finalTotal <= 0) {
+                throw new RuntimeException('Nominal invoice Rp 0 tidak dapat disahkan sebagai lunas.');
+            }
 
-            $transaksi->payment_status   = 'paid';
-            $transaksi->rejection_reason = null;
-            $transaksi->verified_by      = $actorId;
-            $transaksi->verified_at      = now();
-            $transaksi->paid_at          = $transaksi->paid_at ?? now();
-            $transaksi->total_amount     = $finalTotal;
-            $transaksi->amount_received  = $received;
-            $transaksi->change_amount    = max(0, $received - $finalTotal);
-            $transaksi->is_locked        = true;
-            $transaksi->unlock_reason    = null;
-            $transaksi->save();
+            $received = (int) $lockedTrx->amount_received > 0 ? (int) $lockedTrx->amount_received : $finalTotal;
 
-            if ($transaksi->booking) {
-                $booking = $transaksi->booking;
+            $lockedTrx->payment_status   = 'paid';
+            $lockedTrx->rejection_reason = null;
+            $lockedTrx->verified_by      = $actorId;
+            $lockedTrx->verified_at      = now();
+            $lockedTrx->paid_at          = $lockedTrx->paid_at ?? now();
+            $lockedTrx->total_amount     = $finalTotal;
+            $lockedTrx->amount_received  = $received;
+            $lockedTrx->change_amount    = max(0, $received - $finalTotal);
+            $lockedTrx->is_locked        = true;
+            $lockedTrx->unlock_reason    = null;
+            $lockedTrx->save();
+
+            if ($lockedTrx->booking) {
+                $booking = $lockedTrx->booking;
                 if (!in_array(strtolower((string) $booking->status), ['completed', 'finished'], true)) {
                     $booking->status = 'completed';
                 }
-                $booking->payment_method  = $transaksi->payment_method;
+                $booking->payment_method  = $lockedTrx->payment_method;
                 $booking->amount_received = $received;
                 $booking->total_price     = $finalTotal;
                 $booking->save();
@@ -258,8 +284,8 @@ class TransaksiCommandService
             AuditLog::record(
                 'VERIFY_PAYMENT',
                 'Transaksi',
-                $transaksi->id,
-                $transaksi->invoice_number,
+                $lockedTrx->id,
+                $lockedTrx->invoice_number,
                 $oldValues,
                 [
                     'payment_status'  => 'paid',
@@ -271,102 +297,113 @@ class TransaksiCommandService
                 $actorId
             );
 
-            return $transaksi;
+            return $lockedTrx;
         });
+
+        Cache::forget('superadmin_sidebar_counts_v1');
+
+        return $updated;
     }
 
     public function rejectPayment(Transaksi $transaksi, string $reason): Transaksi
     {
-        return DB::transaction(function () use ($transaksi, $reason) {
-            $actorId = $this->resolveActorId();
+        $updated = DB::transaction(function () use ($transaksi, $reason) {
+            $lockedTrx = Transaksi::with('booking')->where('id', $transaksi->id)->lockForUpdate()->firstOrFail();
+            $actorId   = $this->resolveActorId();
             $oldValues = [
-                'payment_status'   => $transaksi->effective_payment_status,
-                'rejection_reason' => $transaksi->rejection_reason,
-                'is_locked'        => (bool) $transaksi->is_locked,
+                'payment_status'   => $lockedTrx->effective_payment_status,
+                'rejection_reason' => $lockedTrx->rejection_reason,
+                'is_locked'        => (bool) $lockedTrx->is_locked,
             ];
 
-            $transaksi->payment_status   = 'rejected';
-            $transaksi->rejection_reason = trim($reason);
-            $transaksi->verified_by      = null;
-            $transaksi->verified_at      = null;
-            $transaksi->paid_at          = null;
-            $transaksi->is_locked        = false;
-            $transaksi->save();
+            $lockedTrx->payment_status   = 'rejected';
+            $lockedTrx->rejection_reason = trim($reason);
+            $lockedTrx->verified_by      = null;
+            $lockedTrx->verified_at      = null;
+            $lockedTrx->paid_at          = null;
+            $lockedTrx->is_locked        = false;
+            $lockedTrx->save();
 
-            if ($transaksi->booking && in_array(strtolower((string) $transaksi->booking->status), ['completed', 'paid', 'finished'], true)) {
-                $transaksi->booking->status = 'waiting_payment';
-                $transaksi->booking->save();
+            if ($lockedTrx->booking && in_array(strtolower((string) $lockedTrx->booking->status), ['completed', 'paid', 'finished'], true)) {
+                $lockedTrx->booking->status = 'waiting_payment';
+                $lockedTrx->booking->save();
             }
 
             AuditLog::record(
                 'REJECT_PAYMENT',
                 'Transaksi',
-                $transaksi->id,
-                $transaksi->invoice_number,
+                $lockedTrx->id,
+                $lockedTrx->invoice_number,
                 $oldValues,
                 [
                     'payment_status'   => 'rejected',
-                    'rejection_reason' => $transaksi->rejection_reason,
+                    'rejection_reason' => $lockedTrx->rejection_reason,
                     'is_locked'        => false,
                 ],
                 $reason,
                 $actorId
             );
 
-            return $transaksi;
+            return $lockedTrx;
         });
+
+        Cache::forget('superadmin_sidebar_counts_v1');
+
+        return $updated;
     }
 
     public function unlock(Transaksi $transaksi, string $reason): Transaksi
     {
         return DB::transaction(function () use ($transaksi, $reason) {
-            $actorId = $this->resolveActorId();
+            $lockedTrx = Transaksi::where('id', $transaksi->id)->lockForUpdate()->firstOrFail();
+            $actorId   = $this->resolveActorId();
             $oldValues = [
-                'is_locked'     => (bool) $transaksi->is_locked,
-                'unlock_reason' => $transaksi->unlock_reason,
+                'is_locked'     => (bool) $lockedTrx->is_locked,
+                'unlock_reason' => $lockedTrx->unlock_reason,
             ];
 
-            $transaksi->is_locked     = false;
-            $transaksi->unlocked_by   = $actorId;
-            $transaksi->unlock_reason = trim($reason);
-            $transaksi->save();
+            $lockedTrx->is_locked     = false;
+            $lockedTrx->unlocked_by   = $actorId;
+            $lockedTrx->unlock_reason = trim($reason);
+            $lockedTrx->save();
 
             AuditLog::record(
                 'UNLOCK_TRANSAKSI',
                 'Transaksi',
-                $transaksi->id,
-                $transaksi->invoice_number,
+                $lockedTrx->id,
+                $lockedTrx->invoice_number,
                 $oldValues,
                 [
                     'is_locked'     => false,
-                    'unlock_reason' => $transaksi->unlock_reason,
+                    'unlock_reason' => $lockedTrx->unlock_reason,
                 ],
                 $reason,
                 $actorId
             );
 
-            return $transaksi;
+            return $lockedTrx;
         });
     }
 
     public function lock(Transaksi $transaksi, ?string $reason = null): Transaksi
     {
         return DB::transaction(function () use ($transaksi, $reason) {
-            $actorId = $this->resolveActorId();
+            $lockedTrx = Transaksi::where('id', $transaksi->id)->lockForUpdate()->firstOrFail();
+            $actorId   = $this->resolveActorId();
             $oldValues = [
-                'is_locked'     => (bool) $transaksi->is_locked,
-                'unlock_reason' => $transaksi->unlock_reason,
+                'is_locked'     => (bool) $lockedTrx->is_locked,
+                'unlock_reason' => $lockedTrx->unlock_reason,
             ];
 
-            $transaksi->is_locked     = true;
-            $transaksi->unlock_reason = null;
-            $transaksi->save();
+            $lockedTrx->is_locked     = true;
+            $lockedTrx->unlock_reason = null;
+            $lockedTrx->save();
 
             AuditLog::record(
                 'LOCK_TRANSAKSI',
                 'Transaksi',
-                $transaksi->id,
-                $transaksi->invoice_number,
+                $lockedTrx->id,
+                $lockedTrx->invoice_number,
                 $oldValues,
                 [
                     'is_locked' => true,
@@ -375,27 +412,29 @@ class TransaksiCommandService
                 $actorId
             );
 
-            return $transaksi;
+            return $lockedTrx;
         });
     }
 
     public function updateNominal(Transaksi $transaksi, array $data): Transaksi
     {
-        if ((bool) ($transaksi->is_locked ?? true)) {
-            throw new RuntimeException('Transaksi masih berstatus LOCKED. Buka kunci (Unlock) terlebih dahulu sebelum melakukan koreksi nominal.');
-        }
-
         return DB::transaction(function () use ($transaksi, $data) {
-            $actorId = $this->resolveActorId();
-            $oldTotal = $transaksi->effective_total;
+            $lockedTrx = Transaksi::with('booking')->where('id', $transaksi->id)->lockForUpdate()->firstOrFail();
+
+            if ((bool) ($lockedTrx->is_locked ?? true)) {
+                throw new RuntimeException('Transaksi masih berstatus LOCKED. Buka kunci (Unlock) terlebih dahulu sebelum melakukan koreksi nominal.');
+            }
+
+            $actorId  = $this->resolveActorId();
+            $oldTotal = $lockedTrx->effective_total;
 
             $oldValues = [
-                'subtotal'        => (int) $transaksi->subtotal,
-                'tax_amount'      => (int) $transaksi->tax_amount,
+                'subtotal'        => (int) $lockedTrx->subtotal,
+                'tax_amount'      => (int) $lockedTrx->tax_amount,
                 'total_amount'    => $oldTotal,
-                'amount_received' => (int) $transaksi->amount_received,
-                'change_amount'   => (int) $transaksi->change_amount,
-                'payment_method'  => (string) $transaksi->payment_method,
+                'amount_received' => (int) $lockedTrx->amount_received,
+                'change_amount'   => (int) $lockedTrx->change_amount,
+                'payment_method'  => (string) $lockedTrx->payment_method,
             ];
 
             $newSubtotal = (int) $data['subtotal'];
@@ -407,34 +446,32 @@ class TransaksiCommandService
             $reason      = trim((string) $data['reason']);
             $autoRelock  = (bool) ($data['auto_relock'] ?? true);
 
-            // Sisipkan baris penyesuaian ke snapshot items JSON agar tidak terjadi selisih pada Modul 07
-            $items = is_array($transaksi->items) ? $transaksi->items : [];
+            $items = is_array($lockedTrx->items) ? $lockedTrx->items : [];
             $delta = $newTotal - $oldTotal;
             if ($delta !== 0) {
                 $items[] = [
-                    'item_name' => '[KOREKSI SUPERADMIN] ' . $reason,
-                    'item_type' => 'adjustment',
-                    'price'     => $delta,
+                    'item_name'   => '[KOREKSI SUPERADMIN] ' . $reason,
+                    'item_type'   => 'adjustment',
+                    'price'       => $delta,
                     'adjusted_at' => now(self::TZ)->toDateTimeString(),
                 ];
             }
 
-            $transaksi->items           = $items;
-            $transaksi->subtotal        = $newSubtotal;
-            $transaksi->tax_amount      = $newTax;
-            $transaksi->total_amount    = $newTotal;
-            $transaksi->amount_received = $newReceived;
-            $transaksi->change_amount   = $newChange;
-            $transaksi->payment_method  = $newMethod;
+            $lockedTrx->items           = $items;
+            $lockedTrx->subtotal        = $newSubtotal;
+            $lockedTrx->tax_amount      = $newTax;
+            $lockedTrx->total_amount    = $newTotal;
+            $lockedTrx->amount_received = $newReceived;
+            $lockedTrx->change_amount   = $newChange;
+            $lockedTrx->payment_method  = $newMethod;
             if ($autoRelock) {
-                $transaksi->is_locked     = true;
-                $transaksi->unlock_reason = null;
+                $lockedTrx->is_locked     = true;
+                $lockedTrx->unlock_reason = null;
             }
-            $transaksi->save();
+            $lockedTrx->save();
 
-            // Sinkronkan ke tabel bookings agar Struk Kasir & Portal Pelanggan 100% identik
-            if ($transaksi->booking) {
-                $booking = $transaksi->booking;
+            if ($lockedTrx->booking) {
+                $booking                    = $lockedTrx->booking;
                 $booking->subtotal_services = $newSubtotal;
                 $booking->tax_amount        = $newTax;
                 $booking->total_price       = $newTotal;
@@ -446,8 +483,8 @@ class TransaksiCommandService
             AuditLog::record(
                 'EDIT_NOMINAL',
                 'Transaksi',
-                $transaksi->id,
-                $transaksi->invoice_number,
+                $lockedTrx->id,
+                $lockedTrx->invoice_number,
                 $oldValues,
                 [
                     'subtotal'        => $newSubtotal,
@@ -457,13 +494,13 @@ class TransaksiCommandService
                     'amount_received' => $newReceived,
                     'change_amount'   => $newChange,
                     'payment_method'  => $newMethod,
-                    'is_locked'       => (bool) $transaksi->is_locked,
+                    'is_locked'       => (bool) $lockedTrx->is_locked,
                 ],
                 $reason,
                 $actorId
             );
 
-            return $transaksi;
+            return $lockedTrx;
         });
     }
 }

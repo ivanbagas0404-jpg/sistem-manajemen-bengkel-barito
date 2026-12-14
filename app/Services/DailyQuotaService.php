@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Http\Controllers\SuperAdmin\MonitoringController;
 use App\Models\Booking;
 use Carbon\Carbon;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -15,6 +16,27 @@ class DailyQuotaService
 
     private static array $tableCache = [];
     private static array $columnCache = [];
+    private static ?array $globalDefaultsCache = null;
+    private static array $dateQuotaCache = [];
+    private static bool $expireCheckedThisRequest = false;
+
+    private static function flushRequestMemo(): void
+    {
+        self::$globalDefaultsCache = null;
+        self::$dateQuotaCache = [];
+    }
+
+    private static function runExpireOverdueThrottled(): void
+    {
+        if (self::$expireCheckedThisRequest || !class_exists(Booking::class)) {
+            return;
+        }
+        self::$expireCheckedThisRequest = true;
+
+        if (Cache::add('abg_expire_overdue_throttle', 1, 60)) {
+            Booking::expireOverdueBookings();
+        }
+    }
 
     private static function hasTableCached(string $table): bool
     {
@@ -37,18 +59,28 @@ class DailyQuotaService
         return self::$columnCache[$key];
     }
 
-    /**
-     * Ambil pengaturan Kuota Standar Global (Servis & Kombo berkuota dinamis, Cuci = Unlimited)
-     */
+    private static function applyDateFilter(Builder $query, string $table, string $dateCol, string $operator, string $dateStr): void
+    {
+        if ($dateCol === 'created_at') {
+            $query->whereDate("{$table}.created_at", $operator, $dateStr);
+        } else {
+            $query->where("{$table}.{$dateCol}", $operator, $dateStr);
+        }
+    }
+
     public static function getGlobalDefaults(): array
     {
+        if (self::$globalDefaultsCache !== null) {
+            return self::$globalDefaultsCache;
+        }
+
         $defaults = [
             'kuota_servis'       => 15,
             'kuota_kombo'        => 8,
-            'kuota_cuci'         => 0, // 0 = Unlimited (tidak dibatasi kuota)
+            'kuota_cuci'         => 0,
             'cuci_unlimited'     => true,
             'auto_lock_on_zero'  => true,
-            'weekly_closed_days' => [], // Array dayOfWeek (0 = Minggu, 1 = Senin, ..., 6 = Sabtu)
+            'weekly_closed_days' => [],
         ];
 
         if (self::hasTableCached('kuota_harians')) {
@@ -78,7 +110,6 @@ class DailyQuotaService
             }
         }
 
-        // Sinkronkan hari non-operasional dari pengaturan Jam & Hari Operasional SuperAdmin (MonitoringController)
         if (
             class_exists(MonitoringController::class) &&
             method_exists(MonitoringController::class, 'getWorkshopHours')
@@ -95,16 +126,13 @@ class DailyQuotaService
                     }
                 }
             } catch (\Throwable $e) {
-                // Abaikan jika MonitoringController belum tersedia
             }
         }
 
+        self::$globalDefaultsCache = $defaults;
         return $defaults;
     }
 
-    /**
-     * Simpan Kuota Standar Global & Libur Rutin Mingguan (Set Once, Auto-Run Forever)
-     */
     public static function saveGlobalDefaults(
         int $kuotaServis,
         int $kuotaKombo,
@@ -132,7 +160,7 @@ class DailyQuotaService
             $payload['kuota_kombo'] = max(0, $kuotaKombo);
         }
         if (self::hasColumnCached('kuota_harians', 'kuota_cuci')) {
-            $payload['kuota_cuci'] = 0; // Cuci tidak dibatasi kuota
+            $payload['kuota_cuci'] = 0;
         }
         if (self::hasColumnCached('kuota_harians', 'auto_lock_on_zero')) {
             $payload['auto_lock_on_zero'] = $autoLockOnZero ? 1 : 0;
@@ -182,11 +210,10 @@ class DailyQuotaService
                 }
             }
         });
+
+        self::flushRequestMemo();
     }
 
-    /**
-     * Atur override kuota atau status buka/tutup (libur) pada tanggal spesifik
-     */
     public static function setDateQuota(
         string $tanggal,
         int $kuotaServis,
@@ -235,11 +262,10 @@ class DailyQuotaService
             }
             DB::table('kuota_harians')->insert($insert);
         }
+
+        unset(self::$dateQuotaCache[$dateStr]);
     }
 
-    /**
-     * Tetapkan Hari Libur Bengkel (bisa 1 tanggal atau rentang tanggal sekaligus)
-     */
     public static function setHolidayRange(string $startDate, ?string $endDate = null, ?string $reason = null): int
     {
         $start = Carbon::parse($startDate, self::TZ)->startOfDay();
@@ -268,9 +294,6 @@ class DailyQuotaService
         });
     }
 
-    /**
-     * Detektor Bentrok Booking Aktif pada rentang tanggal (untuk peringatan cerdas sebelum mengunci libur)
-     */
     public static function checkBookingImpact(string $startDate, ?string $endDate = null): array
     {
         $start = Carbon::parse($startDate, self::TZ)->startOfDay();
@@ -293,18 +316,30 @@ class DailyQuotaService
                 ? 'status'
                 : (self::hasColumnCached('bookings', 'status_pengerjaan') ? 'status_pengerjaan' : null);
 
-            $query = DB::table('bookings')
-                ->where($dateCol, '>=', $start->toDateString())
-                ->where($dateCol, '<=', $end->toDateString());
+            $codeCol = self::hasColumnCached('bookings', 'booking_code')
+                ? 'booking_code'
+                : (self::hasColumnCached('bookings', 'kode_booking') ? 'kode_booking' : 'id');
 
-            foreach ($query->get() as $b) {
-                $st = strtolower(trim((string) ($statusCol ? ($b->{$statusCol} ?? '') : 'pending')));
-                if (in_array($st, ['dibatalkan', 'cancelled', 'batal', 'rejected', 'expired', 'hangus', 'selesai', 'completed', 'lunas', 'paid'], true)) {
-                    continue;
-                }
+            $query = DB::table('bookings');
+            self::applyDateFilter($query, 'bookings', $dateCol, '>=', $start->toDateString());
+            self::applyDateFilter($query, 'bookings', $dateCol, '<=', $end->toDateString());
 
+            if ($statusCol) {
+                $query->whereNotIn(DB::raw("LOWER(TRIM({$statusCol}))"), [
+                    'dibatalkan', 'cancelled', 'batal', 'rejected', 'expired', 'hangus', 'selesai', 'completed', 'lunas', 'paid',
+                ]);
+            }
+
+            $selects = ['bookings.id', "bookings.{$codeCol} as code_val"];
+            if (self::hasColumnCached('bookings', 'booking_source')) {
+                $selects[] = 'bookings.booking_source as src_val';
+            } elseif (self::hasColumnCached('bookings', 'source')) {
+                $selects[] = 'bookings.source as src_val';
+            }
+
+            foreach ($query->select($selects)->get() as $b) {
                 $activeCount++;
-                $src = strtolower((string) ($b->booking_source ?? ($b->source ?? '')));
+                $src = strtolower((string) ($b->src_val ?? ''));
                 if (str_contains($src, 'online')) {
                     $onlineCount++;
                 } else {
@@ -312,7 +347,7 @@ class DailyQuotaService
                 }
 
                 if (count($sampleCodes) < 5) {
-                    $sampleCodes[] = $b->booking_code ?? ('#' . $b->id);
+                    $sampleCodes[] = $b->code_val ?? ('#' . $b->id);
                 }
             }
         }
@@ -327,9 +362,6 @@ class DailyQuotaService
         ];
     }
 
-    /**
-     * Ambil daftar tanggal libur mendatang & riwayat libur terbaru
-     */
     public static function getUpcomingHolidays(int $limit = 15): array
     {
         if (!self::hasTableCached('kuota_harians')) {
@@ -362,9 +394,6 @@ class DailyQuotaService
             ->all();
     }
 
-    /**
-     * Evaluasi apakah bengkel sedang buka saat ini
-     */
     public static function isWorkshopCurrentlyOpen(): array
     {
         $todayStr   = now(self::TZ)->toDateString();
@@ -392,7 +421,6 @@ class DailyQuotaService
                     ];
                 }
             } catch (\Throwable $e) {
-                // Fallback ke jam standar
             }
         }
 
@@ -406,13 +434,15 @@ class DailyQuotaService
         ];
     }
 
-    /**
-     * Ambil data kuota & pemakaian aktual pada tanggal tertentu
-     */
     public static function getQuotaForDate(string $tanggal): array
     {
         $dateObj  = Carbon::parse($tanggal, self::TZ);
         $dateStr  = $dateObj->toDateString();
+
+        if (isset(self::$dateQuotaCache[$dateStr])) {
+            return self::$dateQuotaCache[$dateStr];
+        }
+
         $todayStr = now(self::TZ)->toDateString();
         $defaults = self::getGlobalDefaults();
 
@@ -451,7 +481,6 @@ class DailyQuotaService
             }
         }
 
-        // Jika hari ini dikunci paksa (force_closed) oleh SuperAdmin di Menu 02
         if (
             $dateStr === $todayStr &&
             class_exists(MonitoringController::class) &&
@@ -465,7 +494,6 @@ class DailyQuotaService
                     $catatan    = $wsHours['pesan_tutup'] ?? 'Bengkel ditutup sementara oleh SuperAdmin.';
                 }
             } catch (\Throwable $e) {
-                // Abaikan jika gagal membaca konfigurasi
             }
         }
 
@@ -486,7 +514,7 @@ class DailyQuotaService
         $shortDate    = $dateObj->translatedFormat('d M Y');
         $fullDate     = $dayName . ', ' . $shortDate;
 
-        return [
+        $result = [
             'id'                => $overrideId,
             'tanggal'           => $dateStr,
             'date_label'        => $fullDate,
@@ -524,16 +552,14 @@ class DailyQuotaService
             'can_accept_kombo'  => $isOpenDate && $sisaKombo > 0,
             'can_accept_cuci'   => $isOpenDate,
         ];
+
+        self::$dateQuotaCache[$dateStr] = $result;
+        return $result;
     }
 
-    /**
-     * Hitung pemakaian aktual 1 tanggal (mendukung kolom kendaraans.jumlah_roda & wheel_type)
-     */
     public static function countUsageForDate(string $dateStr): array
     {
-        if (class_exists(Booking::class)) {
-            Booking::expireOverdueBookings();
-        }
+        self::runExpireOverdueThrottled();
 
         $counts = [
             'servis'  => 0,
@@ -560,11 +586,7 @@ class DailyQuotaService
                 : (self::hasColumnCached('bookings', 'status_pengerjaan') ? 'status_pengerjaan' : null);
 
             $query = DB::table('bookings');
-            if ($dateCol === 'created_at') {
-                $query->whereDate('bookings.created_at', $dateStr);
-            } else {
-                $query->where('bookings.' . $dateCol, $dateStr);
-            }
+            self::applyDateFilter($query, 'bookings', $dateCol, '=', $dateStr);
 
             $hasKendaraanJoin = self::hasTableCached('kendaraans') && self::hasColumnCached('bookings', 'kendaraan_id');
             if ($hasKendaraanJoin) {
@@ -621,14 +643,9 @@ class DailyQuotaService
         return $counts;
     }
 
-    /**
-     * Analisa & Evaluasi Real-Time 1 Bulan Penuh (Acuan Penentuan Kuota Bulan Berikutnya & Bahan PDF)
-     */
     public static function getMonthlyEvaluationReport(?string $monthParam = null): array
     {
-        if (class_exists(Booking::class)) {
-            Booking::expireOverdueBookings();
-        }
+        self::runExpireOverdueThrottled();
 
         $nowWib   = now(self::TZ);
         $todayStr = $nowWib->toDateString();
@@ -676,9 +693,9 @@ class DailyQuotaService
                 ? 'booking_code'
                 : (self::hasColumnCached('bookings', 'kode_booking') ? 'kode_booking' : 'id');
 
-            $query = DB::table('bookings')
-                ->where('bookings.' . $dateCol, '>=', $monthStart->toDateString())
-                ->where('bookings.' . $dateCol, '<=', $monthEnd->toDateString());
+            $query = DB::table('bookings');
+            self::applyDateFilter($query, 'bookings', $dateCol, '>=', $monthStart->toDateString());
+            self::applyDateFilter($query, 'bookings', $dateCol, '<=', $monthEnd->toDateString());
 
             $hasKendaraan = self::hasTableCached('kendaraans') && self::hasColumnCached('bookings', 'kendaraan_id');
             if ($hasKendaraan) {
@@ -921,7 +938,6 @@ class DailyQuotaService
 
         $divDays = max(1, $activeOperationalDaysPassed);
 
-        // Evaluasi Servis 1 Bulan
         $avgKuotaServis      = round($sumKuotaServisElapsed / $divDays, 1);
         $avgUsedServis       = round($sumUsedServisElapsed / $divDays, 1);
         $avgSisaServis       = round($sumSisaServisElapsed / $divDays, 1);
@@ -950,7 +966,6 @@ class DailyQuotaService
             $evalServisAdvice = "Utilisasi Servis berada pada level sehat ({$utilServisPct}%), rata-rata terpakai {$avgUsedServis} unit/hari dan selesai {$avgDoneServis} unit/hari. Rekomendasi kuota untuk {$nextMonthLbl}: {$recServis} unit/hari.";
         }
 
-        // Evaluasi Kombo 1 Bulan
         $avgKuotaKombo = round($sumKuotaKomboElapsed / $divDays, 1);
         $avgUsedKombo  = round($sumUsedKomboElapsed / $divDays, 1);
         $avgSisaKombo  = round($sumSisaKomboElapsed / $divDays, 1);
@@ -1040,14 +1055,9 @@ class DailyQuotaService
         ];
     }
 
-    /**
-     * Laporan detail 1 tanggal spesifik (untuk modal rincian unit)
-     */
     public static function getDateOperationalReport(string $tanggal): array
     {
-        if (class_exists(Booking::class)) {
-            Booking::expireOverdueBookings();
-        }
+        self::runExpireOverdueThrottled();
 
         $dateObj  = Carbon::parse($tanggal, self::TZ);
         $dateStr  = $dateObj->toDateString();
@@ -1099,7 +1109,8 @@ class DailyQuotaService
                 ? 'booking_code'
                 : (self::hasColumnCached('bookings', 'kode_booking') ? 'kode_booking' : 'id');
 
-            $query = DB::table('bookings')->where('bookings.' . $dateCol, $dateStr);
+            $query = DB::table('bookings');
+            self::applyDateFilter($query, 'bookings', $dateCol, '=', $dateStr);
 
             $hasKendaraan = self::hasTableCached('kendaraans') && self::hasColumnCached('bookings', 'kendaraan_id');
             $hasUser      = self::hasTableCached('users') && self::hasColumnCached('bookings', 'user_id');
@@ -1212,9 +1223,6 @@ class DailyQuotaService
         ];
     }
 
-    /**
-     * Validasi ketersediaan booking & walk-in
-     */
     public static function validateBookingAvailability(
         string|\DateTimeInterface|null $tanggal = null,
         string $jenisLayanan = 'servis',
@@ -1269,9 +1277,6 @@ class DailyQuotaService
         ];
     }
 
-    /**
-     * Sinkronisasi counter pemakaian aktual ke baris kuota_harians
-     */
     public static function recordUsage(
         string|\DateTimeInterface|null $tanggal = null,
         string $jenisLayanan = 'servis',
@@ -1281,6 +1286,7 @@ class DailyQuotaService
             ? Carbon::parse($tanggal, self::TZ)->toDateString()
             : now(self::TZ)->toDateString();
 
+        unset(self::$dateQuotaCache[$dateStr]);
         $usage = self::countUsageForDate($dateStr);
 
         if (self::hasTableCached('kuota_harians')) {

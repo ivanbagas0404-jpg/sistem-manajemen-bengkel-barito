@@ -5,15 +5,22 @@ namespace App\Http\Controllers\Kasir;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\SuperAdmin\MonitoringController;
 use App\Models\Booking;
+use App\Models\SosReport;
 use App\Services\DailyQuotaService;
 use App\Services\WorkshopTelemetryService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Schema;
 
 class DashboardController extends Controller
 {
     public function index(Request $request)
     {
+        if (Cache::add('bookings_expire_overdue_lock', 1, 60)) {
+            Booking::expireOverdueBookings();
+        }
+
         $tz       = defined(DailyQuotaService::class . '::TZ') ? DailyQuotaService::TZ : 'Asia/Jakarta';
         $appTz    = config('app.timezone', 'UTC');
         $nowWib   = Carbon::now($tz);
@@ -24,7 +31,7 @@ class DashboardController extends Controller
 
         $isJsonFeed = $request->boolean('market_feed') || $request->wantsJson();
 
-        $activeStatuses = [
+        $ongoingStatuses = [
             'pending',
             'checking',
             'confirmed',
@@ -37,39 +44,56 @@ class DashboardController extends Controller
             'ready',
         ];
 
-        $baseQuery = Booking::where(function ($q) use ($startOfTodayApp, $endOfTodayApp, $todayStr, $activeStatuses) {
+        $baseQuery = Booking::where(function ($q) use ($startOfTodayApp, $endOfTodayApp, $todayStr, $ongoingStatuses) {
             $q->whereBetween('created_at', [$startOfTodayApp, $endOfTodayApp])
                 ->orWhere('booking_date', $todayStr)
-                ->orWhereIn('status', $activeStatuses);
+                ->orWhereIn('status', $ongoingStatuses);
         });
 
-        // Jalur Cepat JSON: Hindari eager-loading 5 relasi berat saat live auto-refresh
         $tiketHariIni = $isJsonFeed
             ? (clone $baseQuery)->select(['id', 'status'])->get()
             : (clone $baseQuery)
-                ->with(['vehicle', 'user', 'layanan', 'items', 'transaksi'])
+                ->with([
+                    'vehicle:id,plate_number,vehicle_name,brand,jumlah_roda,color',
+                    'user:id,name,phone,phone_number,email',
+                    'layanan:id,nama_layanan,kategori,harga',
+                ])
                 ->orderByDesc('created_at')
+                ->limit(150)
                 ->get();
 
         $countInProgress = $tiketHariIni->whereIn('status', ['processing', 'in_progress', 'working'])->count();
         $countHoldQueue  = $tiketHariIni->whereIn('status', ['pending', 'checking', 'confirmed', 'checked_in', 'waiting_approval'])->count();
         $countReadyToPay = $tiketHariIni->whereIn('status', ['waiting_payment', 'ready'])->count();
         $countCompleted  = $tiketHariIni->whereIn('status', ['completed', 'paid', 'finished'])->count();
-        $countSos        = $tiketHariIni->whereIn('status', ['cancelled', 'batal'])->count();
+        $countReadyTotal = $countReadyToPay + $countCompleted;
+        $countCancelled  = $tiketHariIni->whereIn('status', ['cancelled', 'batal', 'dibatalkan'])->count();
+
+        $hasSosTable = Cache::rememberForever('schema_has_sos_reports_v1', function () {
+            return Schema::hasTable('sos_reports');
+        });
+        $openSosReports = $hasSosTable
+            ? SosReport::whereIn('status', ['open', 'investigating', 'pending'])->count()
+            : 0;
+        $countSos = $openSosReports > 0 ? $openSosReports : $countCancelled;
 
         $quotaSummary    = WorkshopTelemetryService::getLiveQuotaSummary($todayStr);
+        $workshopHours   = MonitoringController::getWorkshopHours();
         $workshopStatus  = MonitoringController::evaluateOperatingStatus();
         $reviewSummary   = WorkshopTelemetryService::getReviewSummary();
         $marketAnalytics = WorkshopTelemetryService::getMarketAnalytics(30, $tz);
 
         if ($isJsonFeed) {
             $quest = [
-                'semua'        => $tiketHariIni->count(),
-                'in_progress'  => $countInProgress,
-                'hold_queue'   => $countHoldQueue,
-                'ready_to_pay' => $countReadyToPay,
-                'completed'    => $countCompleted,
-                'sos'          => $countSos,
+                'semua'            => $tiketHariIni->count(),
+                'in_progress'      => $countInProgress,
+                'hold_queue'       => $countHoldQueue,
+                'ready_to_pay'     => $countReadyTotal,
+                'ready_only'       => $countReadyToPay,
+                'completed'        => $countCompleted,
+                'sos'              => $countSos,
+                'sos_open_reports' => $openSosReports,
+                'sos_cancelled'    => $countCancelled,
             ];
 
             $etag = '"' . md5(json_encode([
@@ -88,6 +112,7 @@ class DashboardController extends Controller
                 'status'          => 'ok',
                 'updated_at'      => Carbon::now($tz)->format('H:i:s'),
                 'quota'           => $quotaSummary,
+                'workshop_hours'  => $workshopHours,
                 'workshop_status' => $workshopStatus,
                 'review_summary'  => $reviewSummary,
                 'quest'           => $quest,
@@ -97,7 +122,6 @@ class DashboardController extends Controller
 
         foreach ($tiketHariIni as $t) {
             $t->setRelation('kendaraan', $t->vehicle);
-            $t->setRelation('transaction', $t->transaksi);
         }
 
         return view('kasir.dashboard.index', compact(
@@ -106,8 +130,11 @@ class DashboardController extends Controller
             'countHoldQueue',
             'countReadyToPay',
             'countCompleted',
+            'countReadyTotal',
             'countSos',
+            'openSosReports',
             'quotaSummary',
+            'workshopHours',
             'workshopStatus',
             'reviewSummary',
             'marketAnalytics'

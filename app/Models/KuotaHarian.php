@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
@@ -33,5 +34,23 @@ class KuotaHarian extends Model
     public function sisaKombo(): int
     {
         return max(0, (int) $this->kuota_kombo - (int) $this->terpakai_kombo);
+    }
+
+    public function sisaCuci(): int
+    {
+        if ((int) $this->kuota_cuci <= 0) {
+            return 999;
+        }
+        return max(0, (int) $this->kuota_cuci - (int) $this->terpakai_cuci);
+    }
+
+    public function scopeForDate(Builder $query, string $date): Builder
+    {
+        return $query->whereDate('tanggal', $date);
+    }
+
+    public function scopeGlobalDefault(Builder $query): Builder
+    {
+        return $query->whereNull('tanggal');
     }
 }

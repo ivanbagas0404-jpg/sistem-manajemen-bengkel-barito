@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Facades\DB;
 
 class SosReport extends Model
 {
@@ -31,33 +32,21 @@ class SosReport extends Model
         'tanggapan_owner',
     ];
 
-    /**
-     * Kasir yang mengirimkan laporan S.O.S.
-     */
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class, 'user_id');
     }
 
-    /**
-     * Alias relasi untuk pemanggilan dari sisi SuperAdmin.
-     */
     public function kasir(): BelongsTo
     {
         return $this->belongsTo(User::class, 'user_id');
     }
 
-    /**
-     * Alias relasi pelapor untuk kompatibilitas dengan controller & view SuperAdmin.
-     */
     public function pelapor(): BelongsTo
     {
         return $this->belongsTo(User::class, 'user_id');
     }
 
-    /**
-     * Transaksi terkait (nullable jika insiden terjadi sebelum pembayaran POS).
-     */
     public function transaksi(): BelongsTo
     {
         return $this->belongsTo(Transaksi::class, 'transaksi_id');
@@ -74,7 +63,12 @@ class SosReport extends Model
      */
     public function scopeMenunggu(Builder $query): Builder
     {
-        return $query->where('status_resolusi', self::STATUS_MENUNGGU);
+        return $query->whereIn(DB::raw('LOWER(COALESCE(status_resolusi, "menunggu"))'), [
+            'menunggu',
+            'pending',
+            'open',
+            'baru',
+        ]);
     }
 
     /**
@@ -86,6 +80,10 @@ class SosReport extends Model
         $clean = trim((string) $status);
         if ($clean === '' || strcasecmp($clean, 'semua') === 0) {
             return $query;
+        }
+
+        if (strcasecmp($clean, 'menunggu') === 0) {
+            return $this->scopeMenunggu($query);
         }
 
         return $query->where('status_resolusi', $clean);

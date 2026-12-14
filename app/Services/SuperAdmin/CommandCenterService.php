@@ -8,66 +8,63 @@ use App\Models\Booking;
 use App\Models\SosReport;
 use App\Models\Transaksi;
 use App\Models\User;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class CommandCenterService
 {
     private static ?array $cachedSidebarTelemetry = null;
 
-    /**
-     * Telemetri ringan untuk sidebar SuperAdmin (tanpa query Schema/PRAGMA berulang).
-     */
     public static function getSidebarTelemetry(): array
     {
         if (self::$cachedSidebarTelemetry !== null) {
             return self::$cachedSidebarTelemetry;
         }
 
-        $pendingSos = 0;
-        try {
-            $pendingSos = SosReport::whereIn('status_resolusi', [
-                'menunggu', 'pending', 'open', 'baru',
-                'MENUNGGU', 'PENDING', 'OPEN', 'BARU',
-            ])->count();
-        } catch (\Throwable $e) {
+        $counts = Cache::remember('superadmin_sidebar_counts_v1', 10, function () {
             $pendingSos = 0;
-        }
+            $hasSos = Cache::rememberForever('schema_has_sos_reports_v1', fn () => Schema::hasTable('sos_reports'));
+            if ($hasSos) {
+                $pendingSos = SosReport::whereIn('status_resolusi', [
+                    'menunggu', 'pending', 'open', 'baru',
+                    'MENUNGGU', 'PENDING', 'OPEN', 'BARU',
+                ])->count();
+            }
 
-        $pendingPayment = 0;
-        try {
-            $pendingPayment = Transaksi::whereIn('payment_status', [
-                'pending_verification', 'menunggu_verifikasi',
-                'PENDING_VERIFICATION', 'MENUNGGU_VERIFIKASI',
-            ])->count();
-        } catch (\Throwable $e) {
             $pendingPayment = 0;
-        }
+            $hasTrx = Cache::rememberForever('schema_has_transaksis_v1', fn () => Schema::hasTable('transaksis'));
+            if ($hasTrx) {
+                $pendingPayment = Transaksi::whereIn('payment_status', [
+                    'pending_verification', 'menunggu_verifikasi',
+                    'PENDING_VERIFICATION', 'MENUNGGU_VERIFIKASI',
+                ])->count();
+            }
+
+            return [
+                'pendingSos'     => $pendingSos,
+                'pendingPayment' => $pendingPayment,
+            ];
+        });
 
         $workshopStatus = [
             'is_open'      => true,
             'status_label' => 'BENGKEL BUKA',
             'jadwal_text'  => '08:00 – 17:00 WIB',
         ];
-        try {
-            if (class_exists(MonitoringController::class)) {
-                $workshopStatus = MonitoringController::evaluateOperatingStatus();
-            }
-        } catch (\Throwable $e) {
-            // Fallback aman
+        if (class_exists(MonitoringController::class)) {
+            $workshopStatus = MonitoringController::evaluateOperatingStatus();
         }
 
         self::$cachedSidebarTelemetry = [
-            'pendingSos'     => $pendingSos,
-            'pendingPayment' => $pendingPayment,
+            'pendingSos'     => $counts['pendingSos'],
+            'pendingPayment' => $counts['pendingPayment'],
             'workshopStatus' => $workshopStatus,
         ];
 
         return self::$cachedSidebarTelemetry;
     }
 
-    /**
-     * Pencarian Global Real-Time (Ctrl+K) lintas Transaksi, Booking/Plat, Pengguna, dan Audit Log.
-     */
     public function globalSearch(string $rawQuery): array
     {
         $q = trim($rawQuery);
@@ -75,11 +72,14 @@ class CommandCenterService
             return [];
         }
 
-        $term = '%' . $q . '%';
+        $term    = '%' . $q . '%';
         $results = [];
 
-        // 1. Transaksi & Invoice -> Langsung buka modal Inspeksi Forensik di Modul 06
-        $transaksis = Transaksi::with(['booking.vehicle', 'booking.user'])
+        $transaksis = Transaksi::with([
+                'booking:id,booking_code,user_id,kendaraan_id,total_price',
+                'booking.vehicle:id,plate_number',
+                'booking.user:id,name',
+            ])
             ->where(function ($sub) use ($term) {
                 $sub->where('invoice_number', 'like', $term)
                     ->orWhere('sender_name', 'like', $term)
@@ -107,8 +107,10 @@ class CommandCenterService
             ];
         }
 
-        // 2. Booking Aktif / Riwayat, Plat Nomor & Nama Pelanggan -> Modul 02 / 05
-        $bookings = Booking::with(['vehicle', 'user'])
+        $bookings = Booking::with([
+                'vehicle:id,plate_number,vehicle_name',
+                'user:id,name',
+            ])
             ->where(function ($sub) use ($term) {
                 $sub->where('booking_code', 'like', $term)
                     ->orWhereHas('vehicle', fn ($v) => $v->where('plate_number', 'like', $term)->orWhere('vehicle_name', 'like', $term))
@@ -132,11 +134,20 @@ class CommandCenterService
             ];
         }
 
-        // 3. Pengguna (SuperAdmin, Kasir, Pelanggan) -> Modul 04
-        $users = User::where(function ($sub) use ($term) {
+        $hasPhoneNumberCol = Cache::rememberForever('users_has_phone_number_v1', fn () => Schema::hasColumn('users', 'phone_number'));
+
+        $users = User::where(function ($sub) use ($term, $hasPhoneNumberCol, $q) {
                 $sub->where('name', 'like', $term)
                     ->orWhere('email', 'like', $term)
                     ->orWhere('phone', 'like', $term);
+
+                if ($hasPhoneNumberCol) {
+                    $sub->orWhere('phone_number', 'like', $term);
+                }
+
+                if (preg_match('/(\d+)/', $q, $m)) {
+                    $sub->orWhere('id', (int) $m[1]);
+                }
             })
             ->orderBy('name')
             ->limit(3)
@@ -152,24 +163,26 @@ class CommandCenterService
             ];
         }
 
-        // 4. Jejak Audit Forensik -> Modul 07
-        $logs = AuditLog::where(function ($sub) use ($term) {
-                $sub->where('reference_code', 'like', $term)
-                    ->orWhere('action', 'like', $term)
-                    ->orWhere('reason', 'like', $term);
-            })
-            ->orderByDesc('created_at')
-            ->limit(3)
-            ->get();
+        $hasAudit = Cache::rememberForever('schema_has_audit_logs_v1', fn () => Schema::hasTable('audit_logs'));
+        if ($hasAudit) {
+            $logs = AuditLog::where(function ($sub) use ($term) {
+                    $sub->where('reference_code', 'like', $term)
+                        ->orWhere('action', 'like', $term)
+                        ->orWhere('reason', 'like', $term);
+                })
+                ->orderByDesc('created_at')
+                ->limit(3)
+                ->get();
 
-        foreach ($logs as $log) {
-            $results[] = [
-                'category' => 'FORENSIC AUDIT LOG',
-                'code'     => $log->action ?? 'SYSTEM_LOG',
-                'title'    => ($log->reference_code ?? '-') . ' — ' . Str::limit((string) ($log->reason ?? ''), 48),
-                'badge'    => strtoupper((string) ($log->risk_level ?? 'INFO')),
-                'url'      => route('superadmin.laporan', ['search' => $log->reference_code ?: $log->action]),
-            ];
+            foreach ($logs as $log) {
+                $results[] = [
+                    'category' => 'FORENSIC AUDIT LOG',
+                    'code'     => $log->action ?? 'SYSTEM_LOG',
+                    'title'    => ($log->reference_code ?? '-') . ' — ' . Str::limit((string) ($log->reason ?? ''), 48),
+                    'badge'    => strtoupper((string) ($log->risk_level ?? 'INFO')),
+                    'url'      => route('superadmin.laporan', ['search' => $log->reference_code ?: $log->action]),
+                ];
+            }
         }
 
         return $results;

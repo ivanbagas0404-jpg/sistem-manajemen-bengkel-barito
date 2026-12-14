@@ -14,13 +14,49 @@ use Illuminate\View\View;
 
 class ReviewController extends Controller
 {
-    public function index(): View
+    public function index(Request $request): View
     {
-        $reviews = ServiceReview::with(['booking.vehicle', 'user', 'replier'])
-            ->latest()
-            ->get();
+        $ratingFilter = $request->query('rating');
+        $replyFilter  = $request->query('reply_status');
+        $search       = trim((string) $request->query('q', ''));
 
-        return view('kasir.reviews.index', compact('reviews'));
+        $reviews = ServiceReview::with([
+                'booking:id,booking_code,booking_type,kendaraan_id',
+                'booking.vehicle:id,plate_number,vehicle_name',
+                'user:id,name,phone,phone_number',
+                'replier:id,name',
+            ])
+            ->when($ratingFilter !== null && $ratingFilter !== '', function ($q) use ($ratingFilter) {
+                $q->where('rating', (int) $ratingFilter);
+            })
+            ->when($replyFilter === 'unreplied', fn ($q) => $q->whereNull('kasir_reply'))
+            ->when($replyFilter === 'replied', fn ($q) => $q->whereNotNull('kasir_reply'))
+            ->when($search !== '', function ($q) use ($search) {
+                $term = '%' . $search . '%';
+                $q->where(function ($sub) use ($term) {
+                    $sub->where('reviewer_name', 'like', $term)
+                        ->orWhere('comment', 'like', $term)
+                        ->orWhereHas('booking', function ($b) use ($term) {
+                            $b->where('booking_code', 'like', $term)
+                                ->orWhereHas('vehicle', fn ($v) => $v->where('plate_number', 'like', $term));
+                        });
+                });
+            })
+            ->latest()
+            ->paginate(15)
+            ->withQueryString();
+
+        $statsRow = ServiceReview::selectRaw('COUNT(*) as total, COALESCE(AVG(rating), 0) as avg_rating, SUM(CASE WHEN kasir_reply IS NULL THEN 1 ELSE 0 END) as unreplied, SUM(CASE WHEN is_featured = 1 THEN 1 ELSE 0 END) as featured')
+            ->first();
+
+        $reviewStats = [
+            'total'      => (int) ($statsRow->total ?? 0),
+            'avg_rating' => round((float) ($statsRow->avg_rating ?? 0), 1),
+            'unreplied'  => (int) ($statsRow->unreplied ?? 0),
+            'featured'   => (int) ($statsRow->featured ?? 0),
+        ];
+
+        return view('kasir.reviews.index', compact('reviews', 'reviewStats'));
     }
 
     public function reply(Request $request, int $id): RedirectResponse
@@ -33,9 +69,11 @@ class ReviewController extends Controller
             'kasir_reply.max'      => 'Balasan maksimal 1.000 karakter.',
         ]);
 
-        $kasirUser = Auth::guard('kasir')->user() ?? Auth::user();
+        $operatorUser = Auth::guard('kasir')->user()
+            ?? Auth::guard('superadmin')->user()
+            ?? Auth::user();
 
-        DB::transaction(function () use ($id, $validated, $kasirUser) {
+        DB::transaction(function () use ($id, $validated, $operatorUser) {
             $review = ServiceReview::with('booking')->where('id', $id)->lockForUpdate()->firstOrFail();
 
             $oldReply = $review->kasir_reply;
@@ -43,7 +81,7 @@ class ReviewController extends Controller
 
             $review->update([
                 'kasir_reply' => $newReply,
-                'replied_by'  => $kasirUser?->id,
+                'replied_by'  => $operatorUser?->id,
                 'replied_at'  => now('Asia/Jakarta'),
             ]);
 
@@ -57,7 +95,7 @@ class ReviewController extends Controller
                 ['kasir_reply' => $oldReply],
                 ['kasir_reply' => $newReply],
                 'Kasir membalas ulasan pelanggan #' . $review->id . ' (Tiket: ' . $ticketCode . ')',
-                $kasirUser?->id
+                $operatorUser?->id
             );
         });
 
@@ -68,10 +106,12 @@ class ReviewController extends Controller
 
     public function toggleFeatured(int $id): RedirectResponse
     {
-        $kasirUser = Auth::guard('kasir')->user() ?? Auth::user();
+        $operatorUser = Auth::guard('kasir')->user()
+            ?? Auth::guard('superadmin')->user()
+            ?? Auth::user();
 
-        $newState = DB::transaction(function () use ($id, $kasirUser) {
-            $review = ServiceReview::with('booking')->where('id', $id)->lockForUpdate()->firstOrFail();
+        $newState = DB::transaction(function () use ($id, $operatorUser) {
+            $review    = ServiceReview::with('booking')->where('id', $id)->lockForUpdate()->firstOrFail();
             $nextState = !$review->is_featured;
 
             $review->update([
@@ -88,7 +128,7 @@ class ReviewController extends Controller
                 ['is_featured' => !$nextState],
                 ['is_featured' => $nextState],
                 ($nextState ? 'Menyematkan' : 'Melepas') . ' ulasan unggulan #' . $review->id,
-                $kasirUser?->id
+                $operatorUser?->id
             );
 
             return $nextState;

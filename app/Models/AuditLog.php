@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -32,10 +33,6 @@ class AuditLog extends Model
         'new_values' => 'array',
     ];
 
-    /**
-     * Proteksi Forensic Immutability:
-     * Catatan audit tidak boleh diubah atau dihapus setelah tersimpan.
-     */
     protected static function booted(): void
     {
         static::updating(function () {
@@ -52,9 +49,6 @@ class AuditLog extends Model
         return $this->belongsTo(User::class, 'user_id');
     }
 
-    /**
-     * Catat aktivitas & perubahan data ke tabel audit_logs.
-     */
     public static function record(
         string $action,
         ?string $targetType = null,
@@ -91,11 +85,10 @@ class AuditLog extends Model
         ]);
     }
 
-    /**
-     * Scope pencarian & filter multiparameter untuk Modul 07.
-     */
     public function scopeFilter(Builder $query, array $filters): Builder
     {
+        $appTz = config('app.timezone', 'UTC');
+
         return $query
             ->when(!empty($filters['search']), function (Builder $q) use ($filters) {
                 $term = '%' . trim((string) $filters['search']) . '%';
@@ -138,13 +131,16 @@ class AuditLog extends Model
                         ->where('action', 'not like', '%RESET%');
                 }
             })
-            ->when(!empty($filters['date_from']), fn (Builder $q) => $q->whereDate('created_at', '>=', (string) $filters['date_from']))
-            ->when(!empty($filters['date_to']), fn (Builder $q) => $q->whereDate('created_at', '<=', (string) $filters['date_to']));
+            ->when(!empty($filters['date_from']), function (Builder $q) use ($filters, $appTz) {
+                $from = Carbon::parse((string) $filters['date_from'], 'Asia/Jakarta')->startOfDay()->setTimezone($appTz);
+                $q->where('created_at', '>=', $from);
+            })
+            ->when(!empty($filters['date_to']), function (Builder $q) use ($filters, $appTz) {
+                $to = Carbon::parse((string) $filters['date_to'], 'Asia/Jakarta')->endOfDay()->setTimezone($appTz);
+                $q->where('created_at', '<=', $to);
+            });
     }
 
-    /**
-     * Tingkat risiko aksi audit: CRITICAL, WARNING, atau NORMAL.
-     */
     public function getRiskLevelAttribute(): string
     {
         $act = strtoupper((string) $this->action);
@@ -170,9 +166,6 @@ class AuditLog extends Model
         return 'NORMAL';
     }
 
-    /**
-     * Warna badge status aksi untuk tampilan UI Audit Log.
-     */
     public function getActionBadgeClassAttribute(): string
     {
         return match ($this->risk_level) {
@@ -182,9 +175,6 @@ class AuditLog extends Model
         };
     }
 
-    /**
-     * Membangun perbandingan side-by-side antara old_values dan new_values.
-     */
     public function buildDiffRows(): array
     {
         $old  = is_array($this->old_values) ? $this->old_values : [];

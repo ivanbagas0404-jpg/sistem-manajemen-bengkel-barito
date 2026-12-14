@@ -12,9 +12,6 @@ class WorkshopTelemetryService
 {
     public const TZ = 'Asia/Jakarta';
 
-    /**
-     * Ringkasan rating & ulasan pelanggan untuk header Kasir & SuperAdmin.
-     */
     public static function getReviewSummary(): array
     {
         return Cache::remember('workshop_review_summary', 15, function () {
@@ -27,14 +24,15 @@ class WorkshopTelemetryService
                     return ['count' => 0, 'avg' => 0.0, 'unreplied' => 0];
                 }
 
-                $count     = (int) ServiceReview::count();
-                $avg       = $count > 0 ? round((float) ServiceReview::avg('rating'), 1) : 0.0;
-                $unreplied = (int) ServiceReview::whereNull('kasir_reply')->count();
+                $row = ServiceReview::selectRaw('COUNT(*) as total_cnt, COALESCE(AVG(rating), 0) as avg_rating, COALESCE(SUM(CASE WHEN kasir_reply IS NULL THEN 1 ELSE 0 END), 0) as unreplied_cnt')
+                    ->first();
+
+                $count = (int) ($row->total_cnt ?? 0);
 
                 return [
                     'count'     => $count,
-                    'avg'       => $avg,
-                    'unreplied' => $unreplied,
+                    'avg'       => $count > 0 ? round((float) ($row->avg_rating ?? 0), 1) : 0.0,
+                    'unreplied' => (int) ($row->unreplied_cnt ?? 0),
                 ];
             } catch (\Throwable $e) {
                 return ['count' => 0, 'avg' => 0.0, 'unreplied' => 0];
@@ -42,10 +40,6 @@ class WorkshopTelemetryService
         });
     }
 
-    /**
-     * Normalisasi kuota harian dari DailyQuotaService sebagai satu-satunya sumber kebenaran.
-     * Menggunakan kunci exact dari DailyQuotaService::getQuotaForDate() tanpa kueri ulang.
-     */
     public static function getLiveQuotaSummary(string $todayStr): array
     {
         $rawQuota = DailyQuotaService::getQuotaForDate($todayStr);
@@ -81,23 +75,22 @@ class WorkshopTelemetryService
         ];
     }
 
-    /**
-     * Analitik & grafik layanan 30 hari dengan cache 10 detik untuk mencegah beban polling berulang.
-     */
     public static function getMarketAnalytics(int $maxDays = 30, string $tz = self::TZ): array
     {
         $todayKey = Carbon::today($tz)->toDateString();
 
-        return Cache::remember("workshop_market_analytics_{$maxDays}_{$todayKey}", 10, function () use ($maxDays, $tz) {
+        return Cache::remember("workshop_market_analytics_{$maxDays}_{$todayKey}", 15, function () use ($maxDays, $tz) {
             $startDate    = Carbon::today($tz)->subDays($maxDays - 1);
             $startDateStr = $startDate->toDateString();
             $startUtc     = $startDate->copy()->startOfDay()->setTimezone(config('app.timezone', 'UTC'));
+
+            $excludedStatuses = ['cancelled', 'batal', 'dibatalkan', 'expired', 'hangus', 'rejected'];
 
             $records = Booking::select(['id', 'booking_type', 'booking_date', 'status', 'total_price', 'created_at'])
                 ->with([
                     'transaksi:id,booking_id,payment_status,subtotal,total_amount,paid_at',
                 ])
-                ->whereNotIn('status', ['cancelled', 'batal', 'expired'])
+                ->whereNotIn('status', $excludedStatuses)
                 ->where(function ($q) use ($startDateStr, $startUtc) {
                     $q->where('booking_date', '>=', $startDateStr)
                         ->orWhere(function ($sub) use ($startUtc) {
@@ -107,7 +100,6 @@ class WorkshopTelemetryService
                 })
                 ->get();
 
-            // Hanya muat relasi items bagi tiket yang belum memiliki nominal final (hemat RAM & query)
             $zeroNominalIds = $records->filter(function (Booking $b) {
                 $txTotal = $b->transaksi ? (int) ($b->transaksi->effective_total ?? $b->transaksi->total_amount ?? 0) : 0;
                 return $txTotal <= 0 && (int) ($b->total_price ?? 0) <= 0;
@@ -153,7 +145,7 @@ class WorkshopTelemetryService
 
             foreach ($records as $booking) {
                 $status = strtolower(trim((string) ($booking->status ?? 'pending')));
-                if (in_array($status, ['cancelled', 'batal', 'expired'], true)) {
+                if (in_array($status, $excludedStatuses, true)) {
                     continue;
                 }
 

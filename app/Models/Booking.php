@@ -85,11 +85,15 @@ class Booking extends Model
     {
         return $query->whereIn('status', [
             'pending',
+            'checking',
             'confirmed',
             'checked_in',
             'processing',
+            'in_progress',
+            'working',
             'waiting_approval',
             'waiting_payment',
+            'ready',
         ]);
     }
 
@@ -202,7 +206,8 @@ class Booking extends Model
     }
 
     /**
-     * Menandai tiket yang belum check-in menjadi 'expired' sesuai jam tutup dinamis SuperAdmin.
+     * Menandai tiket yang belum check-in menjadi 'expired' sesuai jam tutup dinamis SuperAdmin,
+     * serta mengembalikan slot kuota harian pada tanggal yang terdampak secara akurat.
      */
     public static function expireOverdueBookings(bool $force = false): int
     {
@@ -283,9 +288,14 @@ class Booking extends Model
             'updated_at' => now(),
         ]);
 
-        if ($updated > 0 && class_exists(DailyQuotaService::class) && method_exists(DailyQuotaService::class, 'recordUsage')) {
+        if ($updated > 0 && class_exists(DailyQuotaService::class)) {
             foreach ($affectedDates as $dateStr) {
-                DailyQuotaService::recordUsage($dateStr, 'servis');
+                Cache::forget("daily_quota_{$dateStr}");
+                if (method_exists(DailyQuotaService::class, 'recalculateDate')) {
+                    DailyQuotaService::recalculateDate($dateStr);
+                } elseif (method_exists(DailyQuotaService::class, 'getQuotaForDate')) {
+                    DailyQuotaService::getQuotaForDate($dateStr);
+                }
             }
         }
 

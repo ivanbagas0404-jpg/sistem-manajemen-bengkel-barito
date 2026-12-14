@@ -12,33 +12,17 @@ use Illuminate\View\View;
 
 class AuthController extends Controller
 {
-    public function landing(): RedirectResponse
+    private const MANAGED_GUARDS = ['superadmin', 'kasir', 'customer'];
+
+    public function landing(): View|RedirectResponse
     {
-        if (Auth::guard('superadmin')->check()) {
-            return redirect()->route('superadmin.dashboard');
+        $activeGuard = $this->detectAuthenticatedGuard();
+
+        if ($activeGuard !== null) {
+            return redirect()->route($this->dashboardRouteForGuard($activeGuard));
         }
 
-        if (Auth::guard('kasir')->check()) {
-            return redirect()->route('kasir.dashboard');
-        }
-
-        if (Auth::guard('customer')->check()) {
-            return redirect()->route('customer.dashboard');
-        }
-
-        if (Auth::check()) {
-            $role = trim(strtolower((string) (Auth::user()->role ?? 'customer')));
-
-            if (in_array($role, ['superadmin', 'super_admin', 'owner'], true)) {
-                return redirect()->route('superadmin.dashboard');
-            }
-
-            return $role === 'kasir'
-                ? redirect()->route('kasir.dashboard')
-                : redirect()->route('customer.dashboard');
-        }
-
-        return redirect()->route('login');
+        return view('welcome');
     }
 
     public function workshopStatus(): JsonResponse
@@ -48,16 +32,10 @@ class AuthController extends Controller
 
     public function showLoginForm(): View|RedirectResponse
     {
-        if (Auth::guard('superadmin')->check()) {
-            return redirect()->route('superadmin.dashboard');
-        }
+        $activeGuard = $this->detectAuthenticatedGuard();
 
-        if (Auth::guard('kasir')->check()) {
-            return redirect()->route('kasir.dashboard');
-        }
-
-        if (Auth::guard('customer')->check()) {
-            return redirect()->route('customer.dashboard');
+        if ($activeGuard !== null) {
+            return redirect()->route($this->dashboardRouteForGuard($activeGuard));
         }
 
         return view('auth.login');
@@ -80,27 +58,15 @@ class AuthController extends Controller
                 ])->onlyInput('email');
             }
 
-            $role = trim(strtolower((string) ($user->role ?? 'customer')));
+            $targetGuard = $this->resolveGuardFromRole((string) ($user->role ?? 'customer'));
             $remember = $request->boolean('remember');
 
-            if (in_array($role, ['superadmin', 'super_admin', 'owner'], true)) {
-                Auth::guard('superadmin')->login($user, $remember);
-                Auth::shouldUse('superadmin');
-                $request->session()->regenerate();
-                return redirect()->route('superadmin.dashboard');
-            }
-
-            if ($role === 'kasir') {
-                Auth::guard('kasir')->login($user, $remember);
-                Auth::shouldUse('kasir');
-                $request->session()->regenerate();
-                return redirect()->route('kasir.dashboard');
-            }
-
-            Auth::guard('customer')->login($user, $remember);
-            Auth::shouldUse('customer');
+            Auth::guard($targetGuard)->login($user, $remember);
+            Auth::shouldUse($targetGuard);
+            $request->session()->put('active_workshop_guard', $targetGuard);
             $request->session()->regenerate();
-            return redirect()->route('customer.dashboard');
+
+            return redirect()->route($this->dashboardRouteForGuard($targetGuard));
         }
 
         return back()->withErrors([
@@ -110,9 +76,9 @@ class AuthController extends Controller
 
     public function logout(Request $request): RedirectResponse
     {
-        $targetGuard = strtolower((string) $request->input('guard', ''));
+        $targetGuard = strtolower(trim((string) $request->input('guard', '')));
 
-        if (!in_array($targetGuard, ['superadmin', 'kasir', 'customer', 'web'], true)) {
+        if (!in_array($targetGuard, [...self::MANAGED_GUARDS, 'web'], true)) {
             $refererPath = (string) parse_url((string) $request->headers->get('referer'), PHP_URL_PATH);
             if (str_starts_with($refererPath, '/superadmin')) {
                 $targetGuard = 'superadmin';
@@ -123,17 +89,70 @@ class AuthController extends Controller
             }
         }
 
-        if ($targetGuard !== '' && in_array($targetGuard, ['superadmin', 'kasir', 'customer', 'web'], true)) {
+        if ($targetGuard !== '' && in_array($targetGuard, [...self::MANAGED_GUARDS, 'web'], true)) {
             Auth::guard($targetGuard)->logout();
+            if ($request->session()->get('active_workshop_guard') === $targetGuard) {
+                $request->session()->forget('active_workshop_guard');
+            }
         } else {
-            foreach (['superadmin', 'kasir', 'customer', 'web'] as $guardName) {
+            foreach ([...self::MANAGED_GUARDS, 'web'] as $guardName) {
                 if (Auth::guard($guardName)->check()) {
                     Auth::guard($guardName)->logout();
                 }
             }
+            $request->session()->forget('active_workshop_guard');
+        }
+
+        if ($this->detectAuthenticatedGuard() === null) {
+            $request->session()->invalidate();
         }
 
         $request->session()->regenerateToken();
+
         return redirect()->route('login')->with('success', 'Anda berhasil logout.');
+    }
+
+    private function detectAuthenticatedGuard(): ?string
+    {
+        $preferred = (string) session('active_workshop_guard', '');
+        if ($preferred !== '' && in_array($preferred, self::MANAGED_GUARDS, true) && Auth::guard($preferred)->check()) {
+            return $preferred;
+        }
+
+        foreach (self::MANAGED_GUARDS as $guard) {
+            if (Auth::guard($guard)->check()) {
+                return $guard;
+            }
+        }
+
+        if (Auth::check()) {
+            return $this->resolveGuardFromRole((string) (Auth::user()->role ?? 'customer'));
+        }
+
+        return null;
+    }
+
+    private function resolveGuardFromRole(string $rawRole): string
+    {
+        $role = trim(strtolower($rawRole));
+
+        if (in_array($role, ['superadmin', 'super_admin', 'owner'], true)) {
+            return 'superadmin';
+        }
+
+        if ($role === 'kasir') {
+            return 'kasir';
+        }
+
+        return 'customer';
+    }
+
+    private function dashboardRouteForGuard(string $guard): string
+    {
+        return match ($guard) {
+            'superadmin' => 'superadmin.dashboard',
+            'kasir' => 'kasir.dashboard',
+            default => 'customer.dashboard',
+        };
     }
 }

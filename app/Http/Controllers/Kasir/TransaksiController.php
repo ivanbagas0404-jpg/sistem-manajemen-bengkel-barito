@@ -22,6 +22,10 @@ class TransaksiController extends Controller
 
     private function currentOperatorId(): ?int
     {
+        if (request()->attributes->get('superadmin_supervision') && Auth::guard('superadmin')->check()) {
+            return Auth::guard('superadmin')->id();
+        }
+
         return Auth::guard('kasir')->id()
             ?? Auth::guard('superadmin')->id()
             ?? Auth::id();
@@ -260,10 +264,6 @@ class TransaksiController extends Controller
         return redirect()->back()->with('success', $msg);
     }
 
-    // =========================================================================
-    // JEMBATAN KOMPATIBILITAS RUTE LAMA (MENCEGAH BadMethodCallException)
-    // =========================================================================
-
     public function addService(Request $request)
     {
         $booking = Booking::findOrFail((int) $request->input('booking_id'));
@@ -286,10 +286,13 @@ class TransaksiController extends Controller
     public function respondPartManual(Request $request, int $itemId)
     {
         $item = BookingItem::findOrFail($itemId);
-        $raw  = strtolower(trim((string) $request->input('decision', 'approved')));
-        $request->merge([
-            'decision' => in_array($raw, ['approve', 'approved'], true) ? 'approved' : 'rejected',
-        ]);
+        $raw  = strtolower(trim((string) ($request->input('decision') ?? $request->input('action') ?? '')));
+
+        if (in_array($raw, ['approve', 'approved'], true)) {
+            $request->merge(['decision' => 'approved']);
+        } elseif (in_array($raw, ['reject', 'rejected'], true)) {
+            $request->merge(['decision' => 'rejected']);
+        }
 
         return $this->decideItemManual($request, $item);
     }
