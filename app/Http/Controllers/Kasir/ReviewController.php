@@ -22,8 +22,8 @@ class ReviewController extends Controller
 
         $reviews = ServiceReview::with([
                 'booking:id,booking_code,booking_type,kendaraan_id',
-                'booking.vehicle:id,plate_number,vehicle_name',
-                'user:id,name,phone,phone_number',
+                'booking.kendaraan:id,plate_number,vehicle_name,brand,jumlah_roda',
+                'user:id,name,phone,email',
                 'replier:id,name',
             ])
             ->when($ratingFilter !== null && $ratingFilter !== '', function ($q) use ($ratingFilter) {
@@ -32,13 +32,18 @@ class ReviewController extends Controller
             ->when($replyFilter === 'unreplied', fn ($q) => $q->whereNull('kasir_reply'))
             ->when($replyFilter === 'replied', fn ($q) => $q->whereNotNull('kasir_reply'))
             ->when($search !== '', function ($q) use ($search) {
-                $term = '%' . $search . '%';
+                $escaped = addcslashes($search, '%_');
+                $term    = '%' . $escaped . '%';
                 $q->where(function ($sub) use ($term) {
                     $sub->where('reviewer_name', 'like', $term)
                         ->orWhere('comment', 'like', $term)
+                        ->orWhereHas('user', fn ($u) => $u->where('name', 'like', $term))
                         ->orWhereHas('booking', function ($b) use ($term) {
                             $b->where('booking_code', 'like', $term)
-                                ->orWhereHas('vehicle', fn ($v) => $v->where('plate_number', 'like', $term));
+                                ->orWhereHas('kendaraan', function ($v) use ($term) {
+                                    $v->where('plate_number', 'like', $term)
+                                        ->orWhere('vehicle_name', 'like', $term);
+                                });
                         });
                 });
             })
@@ -46,7 +51,18 @@ class ReviewController extends Controller
             ->paginate(15)
             ->withQueryString();
 
-        $statsRow = ServiceReview::selectRaw('COUNT(*) as total, COALESCE(AVG(rating), 0) as avg_rating, SUM(CASE WHEN kasir_reply IS NULL THEN 1 ELSE 0 END) as unreplied, SUM(CASE WHEN is_featured = 1 THEN 1 ELSE 0 END) as featured')
+        $reviews->getCollection()->each(function ($review) {
+            if ($review->booking && $review->booking->relationLoaded('kendaraan')) {
+                $review->booking->setRelation('vehicle', $review->booking->kendaraan);
+            }
+        });
+
+        $statsRow = ServiceReview::selectRaw('
+                COUNT(*) as total,
+                COALESCE(AVG(rating), 0) as avg_rating,
+                COALESCE(SUM(CASE WHEN kasir_reply IS NULL THEN 1 ELSE 0 END), 0) as unreplied,
+                COALESCE(SUM(CASE WHEN is_featured = 1 THEN 1 ELSE 0 END), 0) as featured
+            ')
             ->first();
 
         $reviewStats = [

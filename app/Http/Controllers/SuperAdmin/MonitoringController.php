@@ -65,19 +65,31 @@ class MonitoringController extends Controller
         $endUtc   = $todayWib->copy()->endOfDay()->setTimezone($appTz);
 
         $activeStatuses = [
-            'pending', 'checking', 'confirmed', 'checked_in',
-            'in_progress', 'processing', 'working',
-            'waiting_approval', 'waiting_payment', 'ready',
-            'PENDING', 'CHECKING', 'CONFIRMED', 'CHECKED_IN',
-            'IN_PROGRESS', 'PROCESSING', 'WAITING_APPROVAL', 'WAITING_PAYMENT', 'READY',
+            'pending',
+            'checking',
+            'confirmed',
+            'checked_in',
+            'in_progress',
+            'processing',
+            'working',
+            'waiting_approval',
+            'waiting_payment',
+            'ready',
         ];
         $closedStatuses = [
-            'paid', 'lunas', 'completed', 'finished', 'cancelled', 'batal', 'dibatalkan', 'expired', 'hangus',
-            'PAID', 'LUNAS', 'COMPLETED', 'FINISHED', 'CANCELLED', 'BATAL', 'EXPIRED',
+            'paid',
+            'lunas',
+            'completed',
+            'finished',
+            'cancelled',
+            'batal',
+            'dibatalkan',
+            'expired',
+            'hangus',
         ];
 
         $activeBookings = Booking::with([
-                'user:id,name,email,phone,phone_number',
+                'user:id,name,email,phone',
                 'vehicle:id,plate_number,vehicle_name,brand,jumlah_roda',
             ])
             ->where(function ($q) use ($todayStr, $startUtc, $endUtc, $activeStatuses) {
@@ -104,6 +116,8 @@ class MonitoringController extends Controller
         $siapBayar         = 0;
 
         foreach ($activeBookings as $b) {
+            $b->setRelation('kendaraan', $b->vehicle);
+
             $type             = strtolower((string) ($b->booking_type ?? ''));
             $status           = strtolower((string) ($b->status ?? ''));
             $isServiceOrCombo = str_contains($type, 'servis') || str_contains($type, 'kombo') || str_contains($type, 'combo');
@@ -353,7 +367,7 @@ class MonitoringController extends Controller
             return back()->with('error', 'Laporan S.O.S tidak ditemukan atau sudah diselesaikan.');
         }
 
-        DB::transaction(function () use ($sosModel, $request, $sos) {
+        DB::transaction(function () use ($sosModel, $request) {
             $lockedSos = SosReport::where('id', $sosModel->id)->lockForUpdate()->firstOrFail();
             $oldStatus = $lockedSos->status_resolusi ?? 'Menunggu';
             $keputusan = (string) ($request->input('status_resolusi') ?: 'Disetujui');
@@ -499,7 +513,7 @@ class MonitoringController extends Controller
                             'agreed_price'    => $newSub,
                             'mechanic_note'   => '[OVERRIDE_OWNER] Disesuaikan oleh SuperAdmin',
                             'approval_status' => 'approved',
-                            'responded_at'    => now(),
+                            'responded_at'    => now('Asia/Jakarta'),
                         ]);
                     }
                 }

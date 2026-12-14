@@ -48,18 +48,18 @@ class DashboardController extends Controller
             $q->whereBetween('created_at', [$startOfTodayApp, $endOfTodayApp])
                 ->orWhere('booking_date', $todayStr)
                 ->orWhereIn('status', $ongoingStatuses);
-        });
+        })
+            ->orderByDesc('created_at')
+            ->limit(150);
 
         $tiketHariIni = $isJsonFeed
             ? (clone $baseQuery)->select(['id', 'status'])->get()
             : (clone $baseQuery)
                 ->with([
-                    'vehicle:id,plate_number,vehicle_name,brand,jumlah_roda,color',
-                    'user:id,name,phone,phone_number,email',
+                    'kendaraan:id,plate_number,vehicle_name,brand,jumlah_roda,color',
+                    'user:id,name,phone,email',
                     'layanan:id,nama_layanan,kategori,harga',
                 ])
-                ->orderByDesc('created_at')
-                ->limit(150)
                 ->get();
 
         $countInProgress = $tiketHariIni->whereIn('status', ['processing', 'in_progress', 'working'])->count();
@@ -72,10 +72,11 @@ class DashboardController extends Controller
         $hasSosTable = Cache::rememberForever('schema_has_sos_reports_v1', function () {
             return Schema::hasTable('sos_reports');
         });
+
         $openSosReports = $hasSosTable
-            ? SosReport::whereIn('status', ['open', 'investigating', 'pending'])->count()
+            ? SosReport::menunggu()->count()
             : 0;
-        $countSos = $openSosReports > 0 ? $openSosReports : $countCancelled;
+        $countSos = $openSosReports;
 
         $quotaSummary    = WorkshopTelemetryService::getLiveQuotaSummary($todayStr);
         $workshopHours   = MonitoringController::getWorkshopHours();
@@ -121,7 +122,7 @@ class DashboardController extends Controller
         }
 
         foreach ($tiketHariIni as $t) {
-            $t->setRelation('kendaraan', $t->vehicle);
+            $t->setRelation('vehicle', $t->kendaraan);
         }
 
         return view('kasir.dashboard.index', compact(
@@ -131,6 +132,7 @@ class DashboardController extends Controller
             'countReadyToPay',
             'countCompleted',
             'countReadyTotal',
+            'countCancelled',
             'countSos',
             'openSosReports',
             'quotaSummary',
