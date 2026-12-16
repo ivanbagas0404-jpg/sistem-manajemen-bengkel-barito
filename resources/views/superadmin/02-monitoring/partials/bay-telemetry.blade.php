@@ -7,23 +7,21 @@
 @endphp
 
 <div class="grid grid-cols-1 xl:grid-cols-2 gap-5 mb-6">
-    {{-- =================================================================== --}}
-    {{-- PANEL KIRI: 4 PIT HOIST MEKANIKAL (ROYAL SAPPHIRE BLUE + GOLD RING) --}}
-    {{-- =================================================================== --}}
+    {{-- PANEL KIRI: 4 PIT HOIST MEKANIKAL --}}
     <div class="lux-card rounded-2xl bg-white border border-blue-200/90 shadow-sm overflow-hidden flex flex-col justify-between">
         <div>
             <div class="px-5 py-4 bg-gradient-to-r from-blue-600 via-blue-600 to-indigo-700 text-white flex items-center justify-between gap-3">
                 <div>
                     <div class="flex items-center gap-2">
-                        <span class="text-[10px] font-mono font-extrabold uppercase tracking-widest text-amber-300">BAY TELEMETRY // 01</span>
+                        <span class="text-[11px] font-mono font-extrabold uppercase tracking-widest text-amber-300">BAY TELEMETRY // 01</span>
                         @if(($summary['pit_overflow'] ?? 0) > 0)
-                            <span class="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-mono text-[9px] font-black">
+                            <span class="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-mono text-[11px] font-black">
                                 +{{ $summary['pit_overflow'] }} Antre Pit
                             </span>
                         @endif
                     </div>
                     <h2 class="font-hud text-lg font-bold tracking-wide text-white">Radar Pit Hoist Mekanikal</h2>
-                    <p class="text-[11px] text-blue-100">Kapasitas Tetap 4 Pit • Servis Berkala, Perbaikan & Kombo</p>
+                    <p class="text-xs text-blue-100">Kapasitas Tetap 4 Pit • Servis Berkala, Perbaikan & Kombo</p>
                 </div>
 
                 <div class="relative w-14 h-14 flex items-center justify-center shrink-0">
@@ -35,7 +33,7 @@
                                 stroke-dashoffset="{{ $circ - ($pitPercent / 100) * $circ }}"
                                 class="transition-all duration-500"/>
                     </svg>
-                    <span id="monPitBadge" class="absolute font-mono text-[11px] font-black text-white">
+                    <span id="monPitBadge" class="absolute font-mono text-xs font-black text-white">
                         {{ $pitCount }}/4
                     </span>
                 </div>
@@ -52,19 +50,19 @@
                     @if ($item)
                         <div class="p-3.5 rounded-xl bg-gradient-to-br from-blue-600 via-blue-600 to-indigo-700 text-white border border-blue-500 border-t-4 border-t-amber-400 shadow-md shadow-blue-600/20 flex flex-col justify-between gap-2.5">
                             <div>
-                                <div class="flex items-center justify-between text-[10px] font-mono font-extrabold">
+                                <div class="flex items-center justify-between text-[11px] font-mono font-extrabold">
                                     <span class="text-amber-300">PIT 0{{ $p + 1 }} • {{ $spkCode }}</span>
-                                    <span class="px-1.5 py-0.5 rounded text-[9px] {{ $isHold ? 'bg-rose-500 text-white font-black' : 'bg-amber-400 text-slate-950 font-black' }}">
+                                    <span class="px-2 py-0.5 rounded text-[11px] {{ $isHold ? 'bg-rose-500 text-white font-black' : 'bg-amber-400 text-slate-950 font-black' }}">
                                         {{ $isHold ? 'HOLD PART' : 'AKTIF' }}
                                     </span>
                                 </div>
                                 <div class="font-mono text-base font-extrabold text-white truncate mt-1.5">
                                     {{ $item->vehicle->plate_number ?? '-' }}
                                 </div>
-                                <div class="text-[11px] text-blue-100 truncate">
+                                <div class="text-xs text-blue-100 truncate">
                                     {{ $item->vehicle->vehicle_name ?? '-' }}
                                 </div>
-                                <div class="flex items-center justify-between text-[10px] font-mono text-blue-200 mt-1.5 pt-1.5 border-t border-blue-500/50">
+                                <div class="flex items-center justify-between text-[11px] font-mono text-blue-200 mt-1.5 pt-1.5 border-t border-blue-500/50">
                                     <span class="truncate">{{ $item->user->name ?? 'Pelanggan' }}</span>
                                     <span class="shrink-0 ml-1">{{ $item->updated_at ? $item->updated_at->diffForHumans(['parts' => 2, 'short' => true]) : '-' }}</span>
                                 </div>
@@ -72,17 +70,17 @@
 
                             <div class="grid grid-cols-3 gap-1.5">
                                 <a href="{{ route('superadmin.monitoring.booking.spk_print', $item->id) }}?preview=1" target="_blank"
-                                   class="py-1.5 rounded-lg bg-white/15 hover:bg-white text-white hover:text-blue-900 text-center font-mono text-[9px] font-black transition">
+                                   class="py-1.5 rounded-lg bg-white/15 hover:bg-white text-white hover:text-blue-900 text-center font-mono text-[11px] font-black transition">
                                     SPK ↗
                                 </a>
                                 <button type="button"
                                         onclick="quickUpdateBookingStatus('{{ route('superadmin.monitoring.booking.status', $item->id) }}', 'waiting_approval', 'Unit di PIT 0{{ $p + 1 }} ditahan sementara untuk konfirmasi sparepart.')"
-                                        class="py-1.5 rounded-lg bg-rose-500/80 hover:bg-rose-500 text-white font-mono text-[9px] font-black transition cursor-pointer">
+                                        class="py-1.5 rounded-lg bg-rose-500/85 hover:bg-rose-500 text-white font-mono text-[11px] font-black transition cursor-pointer">
                                     Hold Part
                                 </button>
                                 <button type="button"
                                         onclick="quickUpdateBookingStatus('{{ route('superadmin.monitoring.booking.status', $item->id) }}', 'ready', 'Pengerjaan di PIT 0{{ $p + 1 }} selesai, unit siap bayar di kasir.')"
-                                        class="py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-mono text-[9px] font-black transition cursor-pointer">
+                                        class="py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-mono text-[11px] font-black transition cursor-pointer">
                                     Selesai ✓
                                 </button>
                             </div>
@@ -90,17 +88,17 @@
                     @else
                         <div class="p-3.5 rounded-xl bg-blue-50/55 border border-blue-200/90 border-t-4 border-t-blue-500 flex flex-col justify-between gap-2.5">
                             <div>
-                                <div class="flex items-center justify-between text-[10px] font-mono font-extrabold">
+                                <div class="flex items-center justify-between text-[11px] font-mono font-extrabold">
                                     <span class="text-blue-700">PIT 0{{ $p + 1 }}</span>
-                                    <span class="px-1.5 py-0.5 rounded text-[9px] bg-blue-100 text-blue-800">KOSONG</span>
+                                    <span class="px-2 py-0.5 rounded text-[11px] bg-blue-100 text-blue-800">KOSONG</span>
                                 </div>
                                 <div class="font-mono text-sm font-extrabold text-slate-900 truncate mt-1.5">STANDBY BAY</div>
-                                <div class="text-[11px] text-slate-500 truncate">Siap menerima unit servis / kombo</div>
+                                <div class="text-xs text-slate-600 truncate">Siap menerima unit servis / kombo</div>
                             </div>
 
                             <button type="button"
                                     onclick="openBayDispatchModal('PIT 0{{ $p + 1 }}', 'PIT')"
-                                    class="w-full py-1.5 rounded-lg bg-white hover:bg-blue-600 text-blue-700 hover:text-white border border-blue-200 hover:border-blue-600 font-mono text-[10px] font-extrabold transition cursor-pointer">
+                                    class="w-full py-2 rounded-lg bg-white hover:bg-blue-600 text-blue-700 hover:text-white border border-blue-200 hover:border-blue-600 font-mono text-[11px] font-extrabold transition cursor-pointer">
                                 + Masukkan Unit
                             </button>
                         </div>
@@ -110,23 +108,21 @@
         </div>
     </div>
 
-    {{-- =================================================================== --}}
-    {{-- PANEL KANAN: 4 BAY CUCI KENDARAAN (AQUA EMERALD TEAL + WHITE RING)  --}}
-    {{-- =================================================================== --}}
+    {{-- PANEL KANAN: 4 BAY CUCI KENDARAAN --}}
     <div class="lux-card rounded-2xl bg-white border border-teal-200/90 shadow-sm overflow-hidden flex flex-col justify-between">
         <div>
             <div class="px-5 py-4 bg-gradient-to-r from-cyan-600 via-teal-600 to-emerald-600 text-white flex items-center justify-between gap-3">
                 <div>
                     <div class="flex items-center gap-2">
-                        <span class="text-[10px] font-mono font-extrabold uppercase tracking-widest text-cyan-100">BAY TELEMETRY // 02</span>
+                        <span class="text-[11px] font-mono font-extrabold uppercase tracking-widest text-cyan-100">BAY TELEMETRY // 02</span>
                         @if(($summary['wash_overflow'] ?? 0) > 0)
-                            <span class="px-2 py-0.5 rounded bg-white text-teal-900 font-mono text-[9px] font-black">
+                            <span class="px-2 py-0.5 rounded bg-white text-teal-900 font-mono text-[11px] font-black">
                                 +{{ $summary['wash_overflow'] }} Antre Cuci
                             </span>
                         @endif
                     </div>
                     <h2 class="font-hud text-lg font-bold tracking-wide text-white">Radar Bay Cuci Kendaraan</h2>
-                    <p class="text-[11px] text-cyan-50">Jalur Cepat 4 Wash Bay • Mobil (R4) & Motor (R2)</p>
+                    <p class="text-xs text-cyan-50">Jalur Cepat 4 Wash Bay • Mobil (R4) & Motor (R2)</p>
                 </div>
 
                 <div class="relative w-14 h-14 flex items-center justify-center shrink-0">
@@ -138,7 +134,7 @@
                                 stroke-dashoffset="{{ $circ - ($washPercent / 100) * $circ }}"
                                 class="transition-all duration-500"/>
                     </svg>
-                    <span id="monWashBadge" class="absolute font-mono text-[11px] font-black text-white">
+                    <span id="monWashBadge" class="absolute font-mono text-xs font-black text-white">
                         {{ $washCount }}/4
                     </span>
                 </div>
@@ -154,19 +150,19 @@
                     @if ($washItem)
                         <div class="p-3.5 rounded-xl bg-gradient-to-br from-teal-600 via-teal-600 to-emerald-700 text-white border border-teal-500 border-t-4 border-t-white shadow-md shadow-teal-600/20 flex flex-col justify-between gap-2.5">
                             <div>
-                                <div class="flex items-center justify-between text-[10px] font-mono font-extrabold">
+                                <div class="flex items-center justify-between text-[11px] font-mono font-extrabold">
                                     <span class="text-cyan-100">WASH 0{{ $w + 1 }} • {{ $washSpk }}</span>
-                                    <span class="px-1.5 py-0.5 rounded text-[9px] bg-white text-teal-950 font-black">
+                                    <span class="px-2 py-0.5 rounded text-[11px] bg-white text-teal-950 font-black">
                                         {{ strtoupper((string) ($washItem->vehicle->vehicle_type ?? 'R4')) }} • CUCI
                                     </span>
                                 </div>
                                 <div class="font-mono text-base font-extrabold text-white truncate mt-1.5">
                                     {{ $washItem->vehicle->plate_number ?? '-' }}
                                 </div>
-                                <div class="text-[11px] text-cyan-50 truncate">
+                                <div class="text-xs text-cyan-50 truncate">
                                     {{ $washItem->vehicle->vehicle_name ?? '-' }}
                                 </div>
-                                <div class="flex items-center justify-between text-[10px] font-mono text-cyan-100 mt-1.5 pt-1.5 border-t border-teal-500/50">
+                                <div class="flex items-center justify-between text-[11px] font-mono text-cyan-100 mt-1.5 pt-1.5 border-t border-teal-500/50">
                                     <span class="truncate">{{ $washItem->user->name ?? 'Pelanggan' }}</span>
                                     <span class="shrink-0 ml-1">{{ $washItem->updated_at ? $washItem->updated_at->diffForHumans(['parts' => 2, 'short' => true]) : '-' }}</span>
                                 </div>
@@ -174,12 +170,12 @@
 
                             <div class="grid grid-cols-2 gap-1.5">
                                 <a href="{{ route('superadmin.monitoring.booking.spk_print', $washItem->id) }}?preview=1" target="_blank"
-                                   class="py-1.5 rounded-lg bg-white/15 hover:bg-white text-white hover:text-teal-900 text-center font-mono text-[9px] font-black transition">
+                                   class="py-1.5 rounded-lg bg-white/15 hover:bg-white text-white hover:text-teal-900 text-center font-mono text-[11px] font-black transition">
                                     Cetak SPK ↗
                                 </a>
                                 <button type="button"
                                         onclick="quickUpdateBookingStatus('{{ route('superadmin.monitoring.booking.status', $washItem->id) }}', 'ready', 'Cuci kendaraan di WASH 0{{ $w + 1 }} selesai, siap bayar di kasir.')"
-                                        class="py-1.5 rounded-lg bg-white hover:bg-amber-300 text-teal-950 font-mono text-[9px] font-black transition cursor-pointer">
+                                        class="py-1.5 rounded-lg bg-white hover:bg-amber-300 text-teal-950 font-mono text-[11px] font-black transition cursor-pointer">
                                     Selesai Cuci ✓
                                 </button>
                             </div>
@@ -187,17 +183,17 @@
                     @else
                         <div class="p-3.5 rounded-xl bg-teal-50/55 border border-teal-200/90 border-t-4 border-t-teal-500 flex flex-col justify-between gap-2.5">
                             <div>
-                                <div class="flex items-center justify-between text-[10px] font-mono font-extrabold">
+                                <div class="flex items-center justify-between text-[11px] font-mono font-extrabold">
                                     <span class="text-teal-700">WASH 0{{ $w + 1 }}</span>
-                                    <span class="px-1.5 py-0.5 rounded text-[9px] bg-teal-100 text-teal-800">TERSEDIA</span>
+                                    <span class="px-2 py-0.5 rounded text-[11px] bg-teal-100 text-teal-800">TERSEDIA</span>
                                 </div>
                                 <div class="font-mono text-sm font-extrabold text-slate-900 truncate mt-1.5">JALUR KOSONG</div>
-                                <div class="text-[11px] text-slate-500 truncate">Siap cuci cepat mobil & motor</div>
+                                <div class="text-xs text-slate-600 truncate">Siap cuci cepat mobil & motor</div>
                             </div>
 
                             <button type="button"
                                     onclick="openBayDispatchModal('WASH 0{{ $w + 1 }}', 'WASH')"
-                                    class="w-full py-1.5 rounded-lg bg-white hover:bg-teal-600 text-teal-700 hover:text-white border border-teal-200 hover:border-teal-600 font-mono text-[10px] font-extrabold transition cursor-pointer">
+                                    class="w-full py-2 rounded-lg bg-white hover:bg-teal-600 text-teal-700 hover:text-white border border-teal-200 hover:border-teal-600 font-mono text-[11px] font-extrabold transition cursor-pointer">
                                 + Masukkan Unit
                             </button>
                         </div>
@@ -208,26 +204,24 @@
     </div>
 </div>
 
-{{-- ======================================================================= --}}
-{{-- MODAL DIRECT BAY DISPATCH (MASUKKAN ANTREAN KE SLOT PIT / WASH KOSONG)  --}}
-{{-- ======================================================================= --}}
-<div id="bayDispatchModal" class="fixed inset-0 z-50 hidden bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+{{-- MODAL DIRECT BAY DISPATCH --}}
+<div id="bayDispatchModal" onclick="if(event.target === this) closeBayDispatchModal()" class="fixed inset-0 z-50 hidden bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="lux-card bg-white rounded-2xl max-w-md w-full overflow-hidden border border-indigo-200 shadow-2xl">
         <div class="px-5 py-4 bg-gradient-to-r from-blue-600 to-indigo-700 text-white flex items-center justify-between">
             <div>
-                <span class="font-mono text-[10px] font-extrabold uppercase tracking-wider text-amber-300">DIRECT BAY DISPATCH</span>
+                <span class="font-mono text-[11px] font-extrabold uppercase tracking-wider text-amber-300">DIRECT BAY DISPATCH</span>
                 <h3 id="bayDispatchTitle" class="font-hud text-lg font-bold mt-0.5">Masukkan Unit ke PIT 01</h3>
             </div>
             <button type="button" onclick="closeBayDispatchModal()" class="w-8 h-8 rounded-lg bg-white/15 hover:bg-white/25 text-white font-bold cursor-pointer">✕</button>
         </div>
 
-        <div class="p-5 space-y-3 text-xs">
+        <div class="p-5 space-y-3 text-xs sm:text-sm">
             <p class="text-slate-600 font-medium">Pilih kendaraan dari antrean tunggu untuk langsung dikerjakan pada slot ini:</p>
             <div id="bayDispatchList" class="space-y-2 max-h-72 overflow-y-auto"></div>
         </div>
 
         <div class="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end">
-            <button type="button" onclick="closeBayDispatchModal()" class="px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold cursor-pointer">
+            <button type="button" onclick="closeBayDispatchModal()" class="min-h-[40px] px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold cursor-pointer">
                 Tutup
             </button>
         </div>
@@ -237,6 +231,7 @@
 @push('scripts')
 <script>
     window.openBayDispatchModal = function (slotName, targetCategory) {
+        const esc = window.escMonHtml || ((s) => String(s ?? ''));
         document.getElementById('bayDispatchTitle').textContent = `Masukkan Unit ke ${slotName}`;
         const listEl = document.getElementById('bayDispatchList');
         const waitingUnits = (window.latestBookings || []).filter(b => b.status_group === 'pending');
@@ -248,14 +243,16 @@
                 <div class="p-3 rounded-xl border border-slate-200 hover:border-indigo-500 bg-white flex items-center justify-between gap-3 transition">
                     <div class="min-w-0">
                         <div class="flex items-center gap-1.5">
-                            <span class="font-mono font-extrabold text-slate-900">${u.plate}</span>
-                            <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono text-[9px] font-extrabold">${u.layanan}</span>
+                            <span class="font-mono font-extrabold text-slate-900">${esc(u.plate)}</span>
+                            <span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono text-[11px] font-extrabold">${esc(u.layanan)}</span>
                         </div>
-                        <div class="text-[11px] text-slate-600 truncate mt-0.5">${u.vehicle_name} • ${u.customer}</div>
+                        <div class="text-xs text-slate-600 truncate mt-0.5">${esc(u.vehicle_name)} • ${esc(u.customer)}</div>
                     </div>
                     <button type="button"
-                            onclick="executeBayDispatch('${u.update_url}', '${slotName}')"
-                            class="px-3 py-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-mono text-[10px] font-extrabold shrink-0 cursor-pointer">
+                            data-url="${esc(u.update_url)}"
+                            data-slot="${esc(slotName)}"
+                            onclick="executeBayDispatch(this.dataset.url, this.dataset.slot)"
+                            class="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-mono text-xs font-extrabold shrink-0 cursor-pointer">
                         Tugaskan →
                     </button>
                 </div>

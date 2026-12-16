@@ -1,6 +1,4 @@
-<!-- Styling CSS Level Game Engine -->
 <style>
-    /* Latar Belakang Hologram Grid */
     .ps5-grid {
         background-image:
             linear-gradient(to right, rgba(0, 255, 255, 0.05) 1px, transparent 1px),
@@ -15,7 +13,6 @@
         100% { transform: perspective(500px) rotateX(60deg) translateY(50px) translateZ(-200px); }
     }
 
-    /* Partikel Bara Api (Embers) */
     @keyframes fly-up {
         0% { transform: translateY(100vh) scale(0.5); opacity: 1; }
         100% { transform: translateY(-20vh) scale(1.5); opacity: 0; }
@@ -30,26 +27,37 @@
         animation: fly-up linear infinite;
     }
 
-    /* Getaran Layar saat diklik (Screen Shake) */
     @keyframes screen-shake {
         0%, 100% { transform: translate(0, 0); }
-        20% { transform: translate(-3px, 2px); }
-        40% { transform: translate(3px, -2px); }
-        60% { transform: translate(-3px, -2px); }
-        80% { transform: translate(3px, 2px); }
+        25% { transform: translate(-2px, 1px); }
+        50% { transform: translate(2px, -1px); }
+        75% { transform: translate(-1px, -1px); }
     }
-    .shake-effect { animation: screen-shake 0.3s ease-in-out; }
+    .shake-effect { animation: screen-shake 0.25s ease-in-out; }
+
+    @media (prefers-reduced-motion: reduce) {
+        .ps5-grid, .ember, .shake-effect {
+            animation: none !important;
+        }
+    }
 </style>
 
-<div id="splash-screen" class="fixed inset-0 z-[100] flex flex-col items-center justify-center cursor-pointer overflow-hidden transition-all duration-700 ease-in-out bg-[#02050a]" onclick="masukSistem()">
+<div id="splash-screen" style="display: none;" role="dialog" aria-modal="true" aria-label="Layar Pembuka Auto Barito Garage" class="fixed inset-0 z-[100] flex flex-col items-center justify-center cursor-pointer overflow-hidden transition-all duration-700 ease-in-out bg-[#02050a]" onclick="masukSistem(true)">
 
-    <!-- Latar Belakang & Efek Dimensi -->
+    {{-- Tombol Lewati Cepat (Ramah Lansia & Pengguna Terburu-buru) --}}
+    <button type="button"
+            onclick="event.stopPropagation(); masukSistem(true);"
+            class="absolute top-5 right-5 z-30 min-h-[42px] px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-xs font-extrabold text-slate-200 tracking-wider uppercase backdrop-blur-md transition cursor-pointer">
+        Lewati Intro (ESC) ✕
+    </button>
+
+    {{-- Latar Belakang & Efek Dimensi --}}
     <div class="absolute inset-0 bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-[#0d1830] via-[#040812] to-black opacity-90 z-0"></div>
 
-    <!-- Efek Lantai Grid 3D -->
+    {{-- Efek Lantai Grid 3D --}}
     <div class="absolute bottom-0 w-full h-[60%] ps5-grid opacity-40 z-0 border-t border-cyan-900/30 shadow-[0_-10px_30px_rgba(0,255,255,0.1)]"></div>
 
-    <!-- Generator Bara Api (Embers) -->
+    {{-- Partikel Bara Api (Embers) --}}
     <div class="absolute inset-0 z-0 overflow-hidden pointer-events-none">
         <div class="ember w-2 h-2 left-[20%]" style="animation-duration: 3s; animation-delay: 0s;"></div>
         <div class="ember w-3 h-3 left-[40%]" style="animation-duration: 4s; animation-delay: 1.2s;"></div>
@@ -58,31 +66,25 @@
         <div class="ember w-4 h-4 left-[50%]" style="animation-duration: 5s; animation-delay: 0.8s;"></div>
     </div>
 
-    <!-- Konten Utama (Logo & HUD) -->
-    <div class="relative z-10 text-center flex flex-col items-center w-full px-4 mt-[-5%]">
+    {{-- Konten Utama (Logo & HUD) --}}
+    <div class="relative z-10 text-center flex flex-col items-center w-full px-4 mt-[-3%]">
 
-        <!-- Logo Bengkel (Super Glow & Hover-Float) -->
+        {{-- Logo Bengkel --}}
         <div class="relative animate-[bounce_4s_ease-in-out_infinite] mb-6">
             <div class="absolute inset-0 bg-gradient-to-r from-cyan-600/40 via-blue-500/20 to-orange-600/40 rounded-full blur-[80px] animate-pulse"></div>
-            <img src="{{ asset('images/Logo Bengkel.png') }}" alt="Auto Barito Garage" id="splash-logo" class="relative w-64 md:w-[22rem] mx-auto drop-shadow-[0_0_40px_rgba(0,255,255,0.8)] transition-all duration-700 ease-in-out">
+            <img src="{{ asset('images/Logo Bengkel.png') }}" alt="Auto Barito Garage" id="splash-logo" class="relative w-56 sm:w-64 md:w-[20rem] mx-auto drop-shadow-[0_0_40px_rgba(0,255,255,0.75)] transition-all duration-700 ease-in-out">
         </div>
 
-        <!-- HUD Loading System -->
+        {{-- HUD Loading System --}}
         <div class="flex flex-col items-center justify-center min-h-[140px] w-full">
 
-            <!-- Fase 1: Animasi Loading -->
+            {{-- Fase 1: Animasi Loading --}}
             <div id="loading-phase" class="flex flex-col items-center space-y-5 w-full transition-opacity duration-300">
-
-                <!-- Turbin Multi-Layer -->
                 <div class="relative flex justify-center items-center">
-                    <!-- Glow Api -->
                     <div class="absolute inset-0 w-16 h-16 bg-gradient-to-tr from-orange-600 via-red-500 to-yellow-500 rounded-full blur-xl animate-pulse"></div>
-
-                    <!-- Cincin Luar (Berputar ke kiri) -->
                     <div class="absolute w-16 h-16 border-2 border-dashed border-cyan-400/60 rounded-full animate-[spin_4s_linear_infinite_reverse]"></div>
 
-                    <!-- SVG Turbin (Berputar ke kanan dengan sangat cepat) -->
-                    <svg class="relative w-12 h-12 text-white animate-[spin_0.4s_linear_infinite] drop-shadow-[0_0_15px_rgba(255,255,255,1)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
+                    <svg class="relative w-12 h-12 text-white animate-[spin_0.5s_linear_infinite] drop-shadow-[0_0_15px_rgba(255,255,255,1)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
                         <circle cx="12" cy="12" r="10" />
                         <circle cx="12" cy="12" r="3" />
                         <line x1="12" y1="2" x2="12" y2="9" />
@@ -96,56 +98,74 @@
                     </svg>
                 </div>
 
-                <!-- Progress Bar & Data Log -->
                 <div class="flex flex-col items-center space-y-3 w-full max-w-md">
                     <div class="flex justify-between w-full px-2">
-                        <!-- Teks Dinamis Sistem -->
-                        <p id="system-log" class="text-cyan-400 text-[10px] md:text-xs font-mono font-bold tracking-widest drop-shadow-[0_0_5px_rgba(0,255,255,0.8)] uppercase">
-                            INITIALIZING ENGINE...
+                        <p id="system-log" class="text-cyan-400 text-xs font-mono font-bold tracking-widest uppercase">
+                            MENYIAPKAN SISTEM BENGKEL...
                         </p>
-                        <!-- Persentase Angka -->
-                        <p id="loading-text" class="text-orange-400 text-[10px] md:text-xs font-mono font-black tracking-widest drop-shadow-[0_0_8px_rgba(255,165,0,0.8)]">
+                        <p id="loading-text" class="text-orange-400 text-xs font-mono font-black tracking-widest">
                             0%
                         </p>
                     </div>
 
-                    <!-- Track Bar Cyberpunk -->
-                    <div class="relative w-full h-2 bg-[#060b17] rounded-full overflow-hidden border border-cyan-900/50 shadow-[inset_0_0_10px_rgba(0,0,0,1)]">
+                    <div class="relative w-full h-2.5 bg-[#060b17] rounded-full overflow-hidden border border-cyan-900/50 shadow-[inset_0_0_10px_rgba(0,0,0,1)]">
                         <div id="progress-bar" class="h-full bg-gradient-to-r from-orange-600 via-red-500 to-cyan-400 w-0 transition-all duration-100 relative">
-                            <!-- Cahaya Laser di ujung progress -->
                             <div class="absolute right-0 top-0 bottom-0 w-4 bg-white blur-[2px] shadow-[0_0_15px_#fff]"></div>
                         </div>
                     </div>
                 </div>
             </div>
 
-            <!-- Fase 2: Tombol Masuk (Glassmorphism Game Menu) -->
+            {{-- Fase 2: Tombol Masuk Jelas & Ramah Semua Kalangan --}}
             <div id="enter-phase" class="hidden flex-col items-center">
-                <div class="relative group cursor-pointer animate-[pulse_2s_ease-in-out_infinite]">
-                    <!-- Border glow di belakang tombol -->
-                    <div class="absolute -inset-1 bg-gradient-to-r from-cyan-600 to-blue-600 rounded-lg blur opacity-25 group-hover:opacity-75 transition duration-500"></div>
-
-                    <!-- Tombol Aktual -->
-                    <div class="relative border border-cyan-400/50 bg-slate-900/60 backdrop-blur-xl px-10 py-3 rounded-lg text-center shadow-2xl">
-                        <p class="text-transparent bg-clip-text bg-gradient-to-r from-cyan-200 to-cyan-400 text-sm md:text-base font-black tracking-[0.4em] uppercase drop-shadow-[0_0_15px_rgba(0,255,255,1)]">
-                            PRESS TO START
+                <button type="button"
+                        id="btnEnterPortalStart"
+                        onclick="event.stopPropagation(); masukSistem(true);"
+                        class="relative group cursor-pointer focus:outline-none focus:ring-4 focus:ring-cyan-400/50 rounded-xl">
+                    <div class="absolute -inset-1 bg-gradient-to-r from-amber-500 via-cyan-500 to-blue-600 rounded-xl blur opacity-45 group-hover:opacity-90 transition duration-300"></div>
+                    <div class="relative border border-cyan-300/70 bg-slate-900/90 backdrop-blur-xl px-8 sm:px-10 py-4 rounded-xl text-center shadow-2xl">
+                        <p class="text-white text-sm sm:text-base font-black tracking-[0.2em] uppercase">
+                            MASUK KE PORTAL • PRESS TO START
+                        </p>
+                        <p class="text-cyan-300 text-xs font-semibold mt-1">
+                            Klik tombol ini atau tekan Enter untuk melanjutkan
                         </p>
                     </div>
-                </div>
-                <p class="text-slate-500 text-[10px] mt-5 tracking-[0.3em] font-mono uppercase font-semibold">ALL SYSTEMS ONLINE • SERVER CONNECTED</p>
+                </button>
+                <p class="text-slate-400 text-xs mt-4 tracking-[0.2em] font-mono uppercase font-semibold">
+                    AUTO BARITO GARAGE • ALL SYSTEMS ONLINE
+                </p>
             </div>
-
         </div>
     </div>
 
-    <!-- Kilatan Putih (Warp Transition Overlay) -->
     <div id="flash-overlay" class="absolute inset-0 bg-white opacity-0 pointer-events-none transition-opacity duration-300 z-[110]"></div>
 </div>
 
 <script>
     let isLoaded = false;
+    let isDismissed = false;
+    let splashInterval = null;
 
     document.addEventListener('DOMContentLoaded', () => {
+        const splash = document.getElementById('splash-screen');
+        if (!splash) return;
+
+        const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        let alreadySeen = false;
+        try {
+            alreadySeen = sessionStorage.getItem('ab_portal_splash_seen') === '1';
+        } catch (e) {}
+
+        if (alreadySeen || prefersReduced) {
+            splash.style.display = 'none';
+            isLoaded = true;
+            isDismissed = true;
+            return;
+        }
+
+        splash.style.display = 'flex';
+
         const progressBar = document.getElementById('progress-bar');
         const loadingText = document.getElementById('loading-text');
         const systemLog = document.getElementById('system-log');
@@ -154,69 +174,91 @@
 
         let progress = 0;
 
-        // Logika Pacing (Mengatur Ritme Waktu ~2.5 hingga 3 Detik)
-        const loadingInterval = setInterval(() => {
-
-            // Ritme: Cepat di awal, lambat di tengah (seolah rendering), tembak di akhir
+        splashInterval = setInterval(() => {
             if (progress < 60) {
-                progress += Math.floor(Math.random() * 8) + 2; // Naik 2-10%
-                systemLog.innerText = "CALIBRATING TURBOCHARGER...";
+                progress += Math.floor(Math.random() * 12) + 8;
+                if (systemLog) systemLog.innerText = "CALIBRATING TURBOCHARGER...";
             } else if (progress < 90) {
-                progress += Math.floor(Math.random() * 3) + 1; // Naik 1-4% (melambat)
-                systemLog.innerText = "ESTABLISHING SECURE CONNECTION...";
-                systemLog.classList.replace('text-cyan-400', 'text-yellow-400');
+                progress += Math.floor(Math.random() * 8) + 5;
+                if (systemLog) {
+                    systemLog.innerText = "ESTABLISHING SECURE CONNECTION...";
+                    systemLog.classList.replace('text-cyan-400', 'text-amber-300');
+                }
             } else {
-                progress += Math.floor(Math.random() * 10) + 5; // Naik drastis ke 100%
-                systemLog.innerText = "FINALIZING MODULES...";
+                progress += Math.floor(Math.random() * 12) + 8;
+                if (systemLog) systemLog.innerText = "SIAP DIGUNAKAN...";
             }
 
             if (progress >= 100) {
                 progress = 100;
-                clearInterval(loadingInterval);
+                clearInterval(splashInterval);
                 isLoaded = true;
 
-                // Transisi dari Loading ke Tombol Start
-                loadingPhase.style.opacity = '0';
+                if (loadingPhase) loadingPhase.style.opacity = '0';
                 setTimeout(() => {
-                    loadingPhase.style.display = 'none';
-                    enterPhase.classList.remove('hidden');
-                    enterPhase.classList.add('flex');
-                }, 300);
+                    if (loadingPhase) loadingPhase.style.display = 'none';
+                    if (enterPhase) {
+                        enterPhase.classList.remove('hidden');
+                        enterPhase.classList.add('flex');
+                    }
+                    document.getElementById('btnEnterPortalStart')?.focus();
+                }, 220);
             }
 
-            progressBar.style.width = progress + '%';
-            loadingText.innerText = `${progress}%`;
-        }, 60); // Refresh rate 60ms (Mulus)
+            if (progressBar) progressBar.style.width = progress + '%';
+            if (loadingText) loadingText.innerText = `${progress}%`;
+        }, 55);
     });
 
-    function masukSistem() {
-        if (!isLoaded) return;
+    function masukSistem(forceSkip = false) {
+        if (isDismissed) return;
+        if (!isLoaded && !forceSkip) return;
+
+        isDismissed = true;
+        if (splashInterval) clearInterval(splashInterval);
+
+        try {
+            sessionStorage.setItem('ab_portal_splash_seen', '1');
+        } catch (e) {}
 
         const splash = document.getElementById('splash-screen');
         const logo = document.getElementById('splash-logo');
         const flash = document.getElementById('flash-overlay');
+        if (!splash) return;
 
-        // 1. Efek Getaran Kamera (Screen Shake)
         splash.classList.add('shake-effect');
 
-        // 2. Warp Speed (Logo melesat menembus layar)
         setTimeout(() => {
-            flash.classList.remove('opacity-0');
-            flash.classList.add('opacity-100');
+            if (flash) {
+                flash.classList.remove('opacity-0');
+                flash.classList.add('opacity-100');
+            }
+            if (logo) {
+                logo.classList.add('scale-[3]', 'blur-2xl', 'opacity-0');
+            }
+        }, 100);
 
-            logo.classList.add('scale-[5]', 'blur-3xl', 'opacity-0'); // Ekstrem Zoom In
-        }, 150);
-
-        // 3. Tarik Cahaya Putih (Reveal Form Login)
         setTimeout(() => {
             splash.classList.add('opacity-0');
-            flash.classList.remove('opacity-100');
-            flash.classList.add('opacity-0');
-        }, 400);
+            if (flash) {
+                flash.classList.remove('opacity-100');
+                flash.classList.add('opacity-0');
+            }
+        }, 280);
 
-        // 4. Hancurkan elemen
         setTimeout(() => {
             splash.style.display = 'none';
-        }, 900);
+        }, 620);
     }
+
+    document.addEventListener('keydown', (e) => {
+        if (isDismissed) return;
+        if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
+            const splash = document.getElementById('splash-screen');
+            if (splash && splash.style.display !== 'none') {
+                e.preventDefault();
+                masukSistem(true);
+            }
+        }
+    });
 </script>

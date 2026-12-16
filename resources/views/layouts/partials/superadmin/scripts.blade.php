@@ -13,6 +13,57 @@
         document.getElementById('saTutorialModal')?.classList.add('hidden');
     }
 
+    function syncSuperadminFontButtons(mode) {
+        const btnNormal = document.getElementById('saBtnFontNormal');
+        const btnLarge  = document.getElementById('saBtnFontLarge');
+        if (!btnNormal || !btnLarge) return;
+
+        if (mode === 'large') {
+            btnLarge.className  = 'min-h-[30px] px-2.5 rounded-lg bg-slate-950 text-amber-300 text-[11px] font-black transition cursor-pointer';
+            btnNormal.className = 'min-h-[30px] px-2.5 rounded-lg text-slate-600 hover:text-slate-950 text-[11px] font-bold transition cursor-pointer';
+        } else {
+            btnNormal.className = 'min-h-[30px] px-2.5 rounded-lg bg-slate-950 text-amber-300 text-[11px] font-black transition cursor-pointer';
+            btnLarge.className  = 'min-h-[30px] px-2.5 rounded-lg text-slate-600 hover:text-slate-950 text-[11px] font-bold transition cursor-pointer';
+        }
+    }
+
+    function setSuperadminFontScale(mode) {
+        const html = document.documentElement;
+        if (mode === 'large') {
+            html.classList.remove('text-[15px]');
+            html.classList.add('text-[16.5px]');
+        } else {
+            html.classList.remove('text-[16.5px]');
+            html.classList.add('text-[15px]');
+        }
+        try {
+            localStorage.setItem('ab_superadmin_font_scale', mode);
+        } catch (e) {}
+        syncSuperadminFontButtons(mode);
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        let mode = 'normal';
+        try {
+            if (localStorage.getItem('ab_superadmin_font_scale') === 'large') {
+                mode = 'large';
+            }
+        } catch (e) {}
+        syncSuperadminFontButtons(mode);
+
+        document.querySelectorAll('#superadminSidebar nav a').forEach(link => {
+            link.addEventListener('click', function () {
+                if (this.href === window.location.href || this.href === window.location.href.split('#')[0]) return;
+                const bar  = document.getElementById('saTopProgressBar');
+                const fill = document.getElementById('saTopProgressFill');
+                if (bar && fill) {
+                    bar.style.opacity = '1';
+                    fill.style.width  = '82%';
+                }
+            });
+        });
+    });
+
     let saCmdTimer = null;
     let saCmdActiveIdx = -1;
 
@@ -146,13 +197,26 @@
         }
     });
 
-    setInterval(() => {
+    function updateSuperadminWibClock() {
         const el = document.getElementById('saLiveClock');
         if (!el) return;
         const now = new Date();
-        const days = ['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'];
-        const months = ['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
-        const pad = n => String(n).padStart(2, '0');
-        el.textContent = `${days[now.getDay()]}, ${pad(now.getDate())} ${months[now.getMonth()]} ${now.getFullYear()} • ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())} WIB`;
-    }, 1000);
+        const dateStr = now.toLocaleDateString('id-ID', {
+            weekday: 'long',
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+            timeZone: 'Asia/Jakarta'
+        });
+        const timeStr = now.toLocaleTimeString('en-GB', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+            timeZone: 'Asia/Jakarta'
+        });
+        el.textContent = `${dateStr} • ${timeStr} WIB`;
+    }
+    updateSuperadminWibClock();
+    setInterval(updateSuperadminWibClock, 1000);
 </script>

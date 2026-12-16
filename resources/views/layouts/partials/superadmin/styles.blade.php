@@ -1,20 +1,36 @@
-<script src="https://cdn.tailwindcss.com"></script>
-<script>
-    tailwind.config = {
-        theme: {
-            extend: {
-                boxShadow: {
-                    '2xs': '0 1px 2px 0 rgba(15, 23, 42, 0.04)',
-                    'xs': '0 1px 3px 0 rgba(15, 23, 42, 0.06), 0 1px 2px -1px rgba(15, 23, 42, 0.04)',
-                },
-                backdropBlur: {
-                    'xs': '2px',
+@if (file_exists(public_path('hot')))
+    @vite(['resources/css/app.css', 'resources/js/app.js'])
+@elseif (file_exists(public_path('build/manifest.json')))
+    @php
+        $saManifest = json_decode(file_get_contents(public_path('build/manifest.json')), true);
+    @endphp
+    @if (!empty($saManifest['resources/css/app.css']['file']))
+        <link rel="stylesheet" href="{{ asset('build/' . $saManifest['resources/css/app.css']['file']) }}">
+    @endif
+    @if (!empty($saManifest['resources/js/app.js']['file']))
+        <script type="module" src="{{ asset('build/' . $saManifest['resources/js/app.js']['file']) }}"></script>
+    @endif
+@else
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    boxShadow: {
+                        '2xs': '0 1px 2px 0 rgba(15, 23, 42, 0.04)',
+                        'xs': '0 1px 3px 0 rgba(15, 23, 42, 0.06), 0 1px 2px -1px rgba(15, 23, 42, 0.04)',
+                    },
+                    backdropBlur: {
+                        'xs': '2px',
+                    }
                 }
             }
         }
-    }
-</script>
+    </script>
+@endif
+
 <link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=JetBrains+Mono:wght@500;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
     body {
