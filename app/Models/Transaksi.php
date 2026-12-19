@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -15,7 +16,28 @@ class Transaksi extends Model
 
     protected $table = 'transaksis';
 
-    protected $guarded = ['id'];
+    protected $fillable = [
+        'invoice_number',
+        'booking_id',
+        'user_id',
+        'items',
+        'subtotal',
+        'tax_amount',
+        'total_amount',
+        'payment_method',
+        'payment_status',
+        'payment_proof_path',
+        'sender_name',
+        'rejection_reason',
+        'verified_by',
+        'verified_at',
+        'amount_received',
+        'change_amount',
+        'paid_at',
+        'is_locked',
+        'unlocked_by',
+        'unlock_reason',
+    ];
 
     protected $casts = [
         'items'           => 'array',
@@ -29,33 +51,36 @@ class Transaksi extends Model
         'is_locked'       => 'boolean',
     ];
 
-    /**
-     * Financial Integrity Guard:
-     * 1. Mencegah transaksi bernominal Rp 0 disahkan sebagai 'paid'.
-     * 2. Mencegah akun dengan role 'customer' tercatat sebagai verifikator pembayaran.
-     * 3. Melindungi nominal transaksi yang sudah lunas & terkunci dari modifikasi tanpa pembukaan kunci SuperAdmin.
-     */
     protected static function booted(): void
     {
         static::saving(function (Transaksi $trx) {
             if ($trx->exists) {
-                $wasLocked = (bool) $trx->getOriginal('is_locked');
-                $wasPaid   = strtolower((string) $trx->getOriginal('payment_status')) === 'paid';
+                $wasLocked   = (bool) $trx->getOriginal('is_locked');
+                $wasPaid     = strtolower((string) $trx->getOriginal('payment_status')) === 'paid'
+                    || $trx->getOriginal('paid_at') !== null;
                 $stillLocked = array_key_exists('is_locked', $trx->attributes)
                     ? (bool) $trx->attributes['is_locked']
                     : $wasLocked;
 
-                if ($wasLocked && $wasPaid && $stillLocked && $trx->isDirty(['subtotal', 'tax_amount', 'total_amount', 'total_price'])) {
+                $protectedCols = [
+                    'booking_id',
+                    'subtotal',
+                    'tax_amount',
+                    'total_amount',
+                    'payment_method',
+                    'payment_status',
+                    'paid_at',
+                    'amount_received',
+                    'change_amount',
+                ];
+
+                if ($wasLocked && $wasPaid && $stillLocked && $trx->isDirty($protectedCols)) {
                     throw new InvalidArgumentException('Transaksi sudah berstatus LUNAS dan terkunci audit. Buka kunci terlebih dahulu melalui SuperAdmin.');
                 }
             }
 
             if ($trx->isDirty('payment_status') && strtolower((string) $trx->payment_status) === 'paid') {
-                $nominal = (int) (
-                    $trx->total_amount
-                    ?: ($trx->attributes['total_price'] ?? 0)
-                    ?: $trx->subtotal
-                );
+                $nominal = (int) ($trx->total_amount ?: $trx->subtotal);
                 if ($nominal <= 0) {
                     throw new InvalidArgumentException('Transaksi dengan nominal Rp 0 tidak dapat disahkan sebagai LUNAS (paid).');
                 }
@@ -67,8 +92,8 @@ class Transaksi extends Model
 
             if ($trx->isDirty('verified_by') && !empty($trx->verified_by)) {
                 $verifierRole = DB::table('users')->where('id', $trx->verified_by)->value('role');
-                if ($verifierRole !== null && strtolower(trim((string) $verifierRole)) === 'customer') {
-                    throw new InvalidArgumentException('Akun pelanggan (customer) tidak berwenang memverifikasi pembayaran.');
+                if ($verifierRole !== null && !in_array(strtolower(trim((string) $verifierRole)), ['superadmin', 'super_admin', 'owner', 'kasir'], true)) {
+                    throw new InvalidArgumentException('Hanya akun SuperAdmin atau Kasir yang berwenang memverifikasi pembayaran.');
                 }
             }
         });
@@ -111,11 +136,7 @@ class Transaksi extends Model
 
     public function getEffectiveTotalAttribute(): int
     {
-        $direct = (int) (
-            $this->total_amount
-            ?: ($this->attributes['total_price'] ?? 0)
-            ?: $this->subtotal
-        );
+        $direct = (int) ($this->total_amount ?: $this->subtotal);
 
         if ($direct > 0) {
             return $direct;
@@ -156,6 +177,8 @@ class Transaksi extends Model
 
     public function scopeFilter(Builder $query, array $filters): Builder
     {
+        $appTz = config('app.timezone', 'UTC');
+
         return $query
             ->when(!empty($filters['q']), function (Builder $q) use ($filters) {
                 $term = '%' . trim((string) $filters['q']) . '%';
@@ -190,7 +213,7 @@ class Transaksi extends Model
                 }
             })
             ->when(!empty($filters['payment_method']), function (Builder $q) use ($filters) {
-                $q->whereRaw('LOWER(payment_method) LIKE ?', ['%' . strtolower(trim((string) $filters['payment_method'])) . '%']);
+                $q->where('payment_method', 'like', '%' . trim((string) $filters['payment_method']) . '%');
             })
             ->when(isset($filters['lock_state']) && $filters['lock_state'] !== '', function (Builder $q) use ($filters) {
                 if ($filters['lock_state'] === 'locked') {
@@ -208,7 +231,19 @@ class Transaksi extends Model
                     $q->where('is_locked', false);
                 }
             })
-            ->when(!empty($filters['date_from']), fn (Builder $q) => $q->whereDate('created_at', '>=', (string) $filters['date_from']))
-            ->when(!empty($filters['date_to']), fn (Builder $q) => $q->whereDate('created_at', '<=', (string) $filters['date_to']));
+            ->when(!empty($filters['date_from']), function (Builder $q) use ($filters, $appTz) {
+                try {
+                    $startUtc = Carbon::parse((string) $filters['date_from'], 'Asia/Jakarta')->startOfDay()->setTimezone($appTz);
+                    $q->where('created_at', '>=', $startUtc);
+                } catch (\Throwable $e) {
+                }
+            })
+            ->when(!empty($filters['date_to']), function (Builder $q) use ($filters, $appTz) {
+                try {
+                    $endUtc = Carbon::parse((string) $filters['date_to'], 'Asia/Jakarta')->endOfDay()->setTimezone($appTz);
+                    $q->where('created_at', '<=', $endUtc);
+                } catch (\Throwable $e) {
+                }
+            });
     }
 }

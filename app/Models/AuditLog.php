@@ -13,6 +13,9 @@ use LogicException;
 
 class AuditLog extends Model
 {
+    public const CRITICAL_KEYWORDS = ['UNLOCK', 'DELETE', 'REJECT', 'CANCEL'];
+    public const WARNING_KEYWORDS = ['EDIT', 'OVERRIDE', 'UPDATE', 'RESET'];
+
     protected $table = 'audit_logs';
 
     protected $fillable = [
@@ -59,12 +62,11 @@ class AuditLog extends Model
         ?string $reason = null,
         ?int $actorId = null
     ): ?self {
-        $hasAuditTable = Cache::rememberForever('schema_has_audit_logs_v1', function () {
-            return Schema::hasTable('audit_logs');
-        });
-
-        if (!$hasAuditTable) {
-            return null;
+        if (Cache::get('schema_has_audit_logs_v1') !== true) {
+            if (!Schema::hasTable('audit_logs')) {
+                return null;
+            }
+            Cache::forever('schema_has_audit_logs_v1', true);
         }
 
         $resolvedUserId = $actorId
@@ -108,36 +110,35 @@ class AuditLog extends Model
                 $risk = strtolower(trim((string) $filters['risk_level']));
                 if ($risk === 'critical') {
                     $q->where(function (Builder $sub) {
-                        $sub->where('action', 'like', '%UNLOCK%')
-                            ->orWhere('action', 'like', '%DELETE%')
-                            ->orWhere('action', 'like', '%REJECT%')
-                            ->orWhere('action', 'like', '%CANCEL%');
+                        foreach (self::CRITICAL_KEYWORDS as $kw) {
+                            $sub->orWhere('action', 'like', "%{$kw}%");
+                        }
                     });
                 } elseif ($risk === 'warning') {
                     $q->where(function (Builder $sub) {
-                        $sub->where('action', 'like', '%EDIT%')
-                            ->orWhere('action', 'like', '%OVERRIDE%')
-                            ->orWhere('action', 'like', '%UPDATE%')
-                            ->orWhere('action', 'like', '%RESET%');
+                        foreach (self::WARNING_KEYWORDS as $kw) {
+                            $sub->orWhere('action', 'like', "%{$kw}%");
+                        }
                     });
                 } elseif ($risk === 'normal') {
-                    $q->where('action', 'not like', '%UNLOCK%')
-                        ->where('action', 'not like', '%DELETE%')
-                        ->where('action', 'not like', '%REJECT%')
-                        ->where('action', 'not like', '%CANCEL%')
-                        ->where('action', 'not like', '%EDIT%')
-                        ->where('action', 'not like', '%OVERRIDE%')
-                        ->where('action', 'not like', '%UPDATE%')
-                        ->where('action', 'not like', '%RESET%');
+                    foreach (array_merge(self::CRITICAL_KEYWORDS, self::WARNING_KEYWORDS) as $kw) {
+                        $q->where('action', 'not like', "%{$kw}%");
+                    }
                 }
             })
             ->when(!empty($filters['date_from']), function (Builder $q) use ($filters, $appTz) {
-                $from = Carbon::parse((string) $filters['date_from'], 'Asia/Jakarta')->startOfDay()->setTimezone($appTz);
-                $q->where('created_at', '>=', $from);
+                try {
+                    $from = Carbon::parse((string) $filters['date_from'], 'Asia/Jakarta')->startOfDay()->setTimezone($appTz);
+                    $q->where('created_at', '>=', $from);
+                } catch (\Throwable $e) {
+                }
             })
             ->when(!empty($filters['date_to']), function (Builder $q) use ($filters, $appTz) {
-                $to = Carbon::parse((string) $filters['date_to'], 'Asia/Jakarta')->endOfDay()->setTimezone($appTz);
-                $q->where('created_at', '<=', $to);
+                try {
+                    $to = Carbon::parse((string) $filters['date_to'], 'Asia/Jakarta')->endOfDay()->setTimezone($appTz);
+                    $q->where('created_at', '<=', $to);
+                } catch (\Throwable $e) {
+                }
             });
     }
 
@@ -145,22 +146,16 @@ class AuditLog extends Model
     {
         $act = strtoupper((string) $this->action);
 
-        if (
-            str_contains($act, 'UNLOCK')
-            || str_contains($act, 'DELETE')
-            || str_contains($act, 'REJECT')
-            || str_contains($act, 'CANCEL')
-        ) {
-            return 'CRITICAL';
+        foreach (self::CRITICAL_KEYWORDS as $kw) {
+            if (str_contains($act, $kw)) {
+                return 'CRITICAL';
+            }
         }
 
-        if (
-            str_contains($act, 'EDIT')
-            || str_contains($act, 'OVERRIDE')
-            || str_contains($act, 'UPDATE')
-            || str_contains($act, 'RESET')
-        ) {
-            return 'WARNING';
+        foreach (self::WARNING_KEYWORDS as $kw) {
+            if (str_contains($act, $kw)) {
+                return 'WARNING';
+            }
         }
 
         return 'NORMAL';
@@ -190,8 +185,8 @@ class AuditLog extends Model
 
             $rows[] = [
                 'field'   => (string) $key,
-                'old'     => $this->formatDiffValue($oldVal, $hasOld),
-                'new'     => $this->formatDiffValue($newVal, $hasNew),
+                'old'     => $this->formatDiffValue($oldVal, $hasOld, (string) $key),
+                'new'     => $this->formatDiffValue($newVal, $hasNew, (string) $key),
                 'changed' => $oldVal !== $newVal,
             ];
         }
@@ -199,7 +194,7 @@ class AuditLog extends Model
         return $rows;
     }
 
-    private function formatDiffValue(mixed $val, bool $exists): string
+    private function formatDiffValue(mixed $val, bool $exists, string $field = ''): string
     {
         if (!$exists) {
             return '— (Tidak ada)';
@@ -208,7 +203,10 @@ class AuditLog extends Model
             return 'NULL';
         }
         if (is_bool($val)) {
-            return $val ? 'TRUE (Ya / Terkunci)' : 'FALSE (Tidak / Terbuka)';
+            if ($field === 'is_locked') {
+                return $val ? 'TRUE (Terkunci)' : 'FALSE (Terbuka)';
+            }
+            return $val ? 'TRUE (Ya / Aktif)' : 'FALSE (Tidak / Nonaktif)';
         }
         if (is_array($val)) {
             return json_encode($val, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]';

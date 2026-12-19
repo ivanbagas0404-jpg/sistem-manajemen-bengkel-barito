@@ -3,69 +3,23 @@
 namespace App\Services;
 
 use App\Http\Controllers\SuperAdmin\MonitoringController;
-use App\Models\Booking;
 use Carbon\Carbon;
-use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 
 class DailyQuotaService
 {
     public const TZ = 'Asia/Jakarta';
+    public const UNLIMITED_CUCI = 9999;
 
-    private static array $tableCache = [];
-    private static array $columnCache = [];
     private static ?array $globalDefaultsCache = null;
     private static array $dateQuotaCache = [];
-    private static bool $expireCheckedThisRequest = false;
 
-    private static function flushRequestMemo(): void
+    public static function flushRequestMemo(): void
     {
         self::$globalDefaultsCache = null;
         self::$dateQuotaCache = [];
-    }
-
-    private static function runExpireOverdueThrottled(): void
-    {
-        if (self::$expireCheckedThisRequest || !class_exists(Booking::class)) {
-            return;
-        }
-        self::$expireCheckedThisRequest = true;
-
-        if (Cache::add('abg_expire_overdue_throttle', 1, 60)) {
-            Booking::expireOverdueBookings();
-        }
-    }
-
-    private static function hasTableCached(string $table): bool
-    {
-        if (!array_key_exists($table, self::$tableCache)) {
-            self::$tableCache[$table] = Cache::rememberForever("dq_schema_tbl_{$table}", function () use ($table) {
-                return Schema::hasTable($table);
-            });
-        }
-        return self::$tableCache[$table];
-    }
-
-    private static function hasColumnCached(string $table, string $column): bool
-    {
-        $key = $table . '.' . $column;
-        if (!array_key_exists($key, self::$columnCache)) {
-            self::$columnCache[$key] = Cache::rememberForever("dq_schema_col_{$table}_{$column}", function () use ($table, $column) {
-                return self::hasTableCached($table) && Schema::hasColumn($table, $column);
-            });
-        }
-        return self::$columnCache[$key];
-    }
-
-    private static function applyDateFilter(Builder $query, string $table, string $dateCol, string $operator, string $dateStr): void
-    {
-        if ($dateCol === 'created_at') {
-            $query->whereDate("{$table}.created_at", $operator, $dateStr);
-        } else {
-            $query->where("{$table}.{$dateCol}", $operator, $dateStr);
-        }
     }
 
     public static function getGlobalDefaults(): array
@@ -75,54 +29,38 @@ class DailyQuotaService
         }
 
         $defaults = [
-            'kuota_servis'       => 15,
-            'kuota_kombo'        => 8,
+            'kuota_servis'       => 10,
+            'kuota_kombo'        => 5,
             'kuota_cuci'         => 0,
             'cuci_unlimited'     => true,
             'auto_lock_on_zero'  => true,
             'weekly_closed_days' => [],
         ];
 
-        if (self::hasTableCached('kuota_harians')) {
-            $globalRow = DB::table('kuota_harians')
-                ->whereNull('tanggal')
-                ->orderByDesc('id')
-                ->first();
+        $globalRow = DB::table('kuota_harians')
+            ->whereNull('tanggal')
+            ->orderBy('id')
+            ->first();
 
-            if ($globalRow) {
-                $defaults['kuota_servis'] = max(0, (int) ($globalRow->kuota_servis ?? 15));
+        if ($globalRow) {
+            $defaults['kuota_servis']      = max(0, (int) ($globalRow->kuota_servis ?? 10));
+            $defaults['kuota_kombo']       = max(0, (int) ($globalRow->kuota_kombo ?? 5));
+            $defaults['auto_lock_on_zero'] = (bool) ($globalRow->auto_lock_on_zero ?? true);
 
-                if (self::hasColumnCached('kuota_harians', 'kuota_kombo')) {
-                    $defaults['kuota_kombo'] = max(0, (int) ($globalRow->kuota_kombo ?? 8));
-                }
-
-                if (self::hasColumnCached('kuota_harians', 'auto_lock_on_zero')) {
-                    $defaults['auto_lock_on_zero'] = (bool) $globalRow->auto_lock_on_zero;
-                }
-
-                if (self::hasColumnCached('kuota_harians', 'weekly_closed_days') && !empty($globalRow->weekly_closed_days)) {
-                    $parsed = array_filter(
-                        explode(',', (string) $globalRow->weekly_closed_days),
-                        fn ($v) => $v !== '' && is_numeric($v)
-                    );
-                    $defaults['weekly_closed_days'] = array_values(array_unique(array_map('intval', $parsed)));
-                }
+            if (!empty($globalRow->weekly_closed_days)) {
+                $parsed = array_filter(
+                    explode(',', (string) $globalRow->weekly_closed_days),
+                    fn ($v) => $v !== '' && is_numeric($v)
+                );
+                $defaults['weekly_closed_days'] = array_values(array_unique(array_map('intval', $parsed)));
             }
-        }
-
-        if (
-            class_exists(MonitoringController::class) &&
-            method_exists(MonitoringController::class, 'getWorkshopHours')
-        ) {
+        } elseif (class_exists(MonitoringController::class) && method_exists(MonitoringController::class, 'getWorkshopHours')) {
             try {
                 $wsHours  = MonitoringController::getWorkshopHours();
                 $hariBuka = array_map('intval', (array) ($wsHours['hari_buka'] ?? [1, 2, 3, 4, 5, 6, 7]));
                 foreach ([1, 2, 3, 4, 5, 6, 7] as $isoDay) {
                     if (!in_array($isoDay, $hariBuka, true)) {
-                        $zeroBased = ($isoDay === 7) ? 0 : $isoDay;
-                        if (!in_array($zeroBased, $defaults['weekly_closed_days'], true)) {
-                            $defaults['weekly_closed_days'][] = $zeroBased;
-                        }
+                        $defaults['weekly_closed_days'][] = ($isoDay === 7) ? 0 : $isoDay;
                     }
                 }
             } catch (\Throwable $e) {
@@ -141,75 +79,77 @@ class DailyQuotaService
         ?int $kuotaCuci = 0,
         ?array $weeklyClosedDays = null
     ): void {
-        if (!self::hasTableCached('kuota_harians')) {
-            return;
-        }
-
         $currentDefaults = self::getGlobalDefaults();
         $closedDaysFinal = $weeklyClosedDays !== null
             ? array_values(array_unique(array_map('intval', $weeklyClosedDays)))
             : $currentDefaults['weekly_closed_days'];
 
-        $now = now(self::TZ);
+        $nowApp   = now();
+        $todayStr = Carbon::now(self::TZ)->toDateString();
 
         $payload = [
-            'kuota_servis' => max(0, $kuotaServis),
+            'kuota_servis'       => max(0, $kuotaServis),
+            'kuota_kombo'        => max(0, $kuotaKombo),
+            'kuota_cuci'         => 0,
+            'auto_lock_on_zero'  => $autoLockOnZero ? 1 : 0,
+            'weekly_closed_days' => !empty($closedDaysFinal) ? implode(',', $closedDaysFinal) : null,
+            'updated_at'         => $nowApp,
         ];
 
-        if (self::hasColumnCached('kuota_harians', 'kuota_kombo')) {
-            $payload['kuota_kombo'] = max(0, $kuotaKombo);
-        }
-        if (self::hasColumnCached('kuota_harians', 'kuota_cuci')) {
-            $payload['kuota_cuci'] = 0;
-        }
-        if (self::hasColumnCached('kuota_harians', 'auto_lock_on_zero')) {
-            $payload['auto_lock_on_zero'] = $autoLockOnZero ? 1 : 0;
-        }
-        if (self::hasColumnCached('kuota_harians', 'weekly_closed_days')) {
-            $payload['weekly_closed_days'] = !empty($closedDaysFinal) ? implode(',', $closedDaysFinal) : null;
-        }
-        if (self::hasColumnCached('kuota_harians', 'updated_at')) {
-            $payload['updated_at'] = $now;
-        }
+        DB::transaction(function () use ($payload, $applyToday, $kuotaServis, $kuotaKombo, $nowApp, $todayStr) {
+            $existingGlobal = DB::table('kuota_harians')
+                ->whereNull('tanggal')
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->first();
 
-        DB::transaction(function () use ($payload, $applyToday, $kuotaServis, $kuotaKombo, $now) {
-            $existingGlobal = DB::table('kuota_harians')->whereNull('tanggal')->first();
             if ($existingGlobal) {
                 DB::table('kuota_harians')->where('id', $existingGlobal->id)->update($payload);
             } else {
-                $insert = array_merge(['tanggal' => null], $payload);
-                if (self::hasColumnCached('kuota_harians', 'is_open')) {
-                    $insert['is_open'] = 1;
-                }
-                if (self::hasColumnCached('kuota_harians', 'status_operasional')) {
-                    $insert['status_operasional'] = 'buka';
-                }
-                if (self::hasColumnCached('kuota_harians', 'created_at')) {
-                    $insert['created_at'] = $now;
-                }
-                DB::table('kuota_harians')->insert($insert);
+                DB::table('kuota_harians')->insert(array_merge([
+                    'tanggal'            => null,
+                    'terpakai_servis'    => 0,
+                    'terpakai_kombo'     => 0,
+                    'terpakai_cuci'      => 0,
+                    'is_open'            => 1,
+                    'status_operasional' => 'buka',
+                    'created_at'         => $nowApp,
+                ], $payload));
             }
 
             if ($applyToday) {
-                $todayStr = $now->toDateString();
-                $todayRow = DB::table('kuota_harians')->where('tanggal', $todayStr)->first();
+                $todayRow = DB::table('kuota_harians')
+                    ->where('tanggal', $todayStr)
+                    ->lockForUpdate()
+                    ->first();
+
                 if ($todayRow) {
-                    $todayUpdate = [
+                    DB::table('kuota_harians')->where('id', $todayRow->id)->update([
                         'kuota_servis' => max(0, $kuotaServis),
-                    ];
-                    if (self::hasColumnCached('kuota_harians', 'kuota_kombo')) {
-                        $todayUpdate['kuota_kombo'] = max(0, $kuotaKombo);
-                    }
-                    if (self::hasColumnCached('kuota_harians', 'kuota_cuci')) {
-                        $todayUpdate['kuota_cuci'] = 0;
-                    }
-                    if (self::hasColumnCached('kuota_harians', 'updated_at')) {
-                        $todayUpdate['updated_at'] = $now;
-                    }
-                    DB::table('kuota_harians')->where('id', $todayRow->id)->update($todayUpdate);
+                        'kuota_kombo'  => max(0, $kuotaKombo),
+                        'kuota_cuci'   => 0,
+                        'updated_at'   => $nowApp,
+                    ]);
                 }
             }
         });
+
+        if ($weeklyClosedDays !== null && class_exists(MonitoringController::class)) {
+            try {
+                $wsHours     = MonitoringController::getWorkshopHours();
+                $newHariBuka = [];
+                foreach ([1, 2, 3, 4, 5, 6, 7] as $isoDay) {
+                    $zeroBased = ($isoDay === 7) ? 0 : $isoDay;
+                    if (!in_array($zeroBased, $closedDaysFinal, true)) {
+                        $newHariBuka[] = $isoDay;
+                    }
+                }
+                $wsHours['hari_buka'] = $newHariBuka;
+                Storage::disk('local')->put('workshop_hours.json', json_encode($wsHours, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+                Cache::forget('workshop_hours_config_v1');
+            } catch (\Throwable $e) {
+            }
+        }
 
         self::flushRequestMemo();
     }
@@ -222,46 +162,41 @@ class DailyQuotaService
         ?string $catatan = null,
         ?int $kuotaCuci = 0
     ): void {
-        if (!self::hasTableCached('kuota_harians')) {
-            return;
-        }
-
         $dateStr = Carbon::parse($tanggal, self::TZ)->toDateString();
-        $now     = now(self::TZ);
+        $nowApp  = now();
 
         $payload = [
-            'kuota_servis' => $isOpen ? max(0, $kuotaServis) : 0,
+            'kuota_servis'       => $isOpen ? max(0, $kuotaServis) : 0,
+            'kuota_kombo'        => $isOpen ? max(0, $kuotaKombo) : 0,
+            'kuota_cuci'         => 0,
+            'is_open'            => $isOpen ? 1 : 0,
+            'status_operasional' => $isOpen ? 'buka' : 'tutup',
+            'catatan'            => $catatan ?: (!$isOpen ? 'Bengkel Libur / Tutup Operasional' : null),
+            'updated_at'         => $nowApp,
         ];
 
-        if (self::hasColumnCached('kuota_harians', 'kuota_kombo')) {
-            $payload['kuota_kombo'] = $isOpen ? max(0, $kuotaKombo) : 0;
-        }
-        if (self::hasColumnCached('kuota_harians', 'kuota_cuci')) {
-            $payload['kuota_cuci'] = 0;
-        }
-        if (self::hasColumnCached('kuota_harians', 'is_open')) {
-            $payload['is_open'] = $isOpen ? 1 : 0;
-        }
-        if (self::hasColumnCached('kuota_harians', 'status_operasional')) {
-            $payload['status_operasional'] = $isOpen ? 'buka' : 'tutup';
-        }
-        if (self::hasColumnCached('kuota_harians', 'catatan')) {
-            $payload['catatan'] = $catatan ?: (!$isOpen ? 'Bengkel Libur / Tutup Operasional' : null);
-        }
-        if (self::hasColumnCached('kuota_harians', 'updated_at')) {
-            $payload['updated_at'] = $now;
-        }
+        DB::transaction(function () use ($dateStr, $payload, $nowApp) {
+            $existing = DB::table('kuota_harians')
+                ->where('tanggal', $dateStr)
+                ->lockForUpdate()
+                ->first();
 
-        $existing = DB::table('kuota_harians')->where('tanggal', $dateStr)->first();
-        if ($existing) {
-            DB::table('kuota_harians')->where('id', $existing->id)->update($payload);
-        } else {
-            $insert = array_merge(['tanggal' => $dateStr], $payload);
-            if (self::hasColumnCached('kuota_harians', 'created_at')) {
-                $insert['created_at'] = $now;
+            if ($existing) {
+                DB::table('kuota_harians')->where('id', $existing->id)->update($payload);
+            } else {
+                DB::table('kuota_harians')->insertOrIgnore(array_merge([
+                    'tanggal'         => $dateStr,
+                    'terpakai_servis' => 0,
+                    'terpakai_kombo'  => 0,
+                    'terpakai_cuci'   => 0,
+                    'created_at'      => $nowApp,
+                ], $payload));
+
+                DB::table('kuota_harians')
+                    ->where('tanggal', $dateStr)
+                    ->update($payload);
             }
-            DB::table('kuota_harians')->insert($insert);
-        }
+        });
 
         unset(self::$dateQuotaCache[$dateStr]);
     }
@@ -307,48 +242,25 @@ class DailyQuotaService
         $walkinCount = 0;
         $sampleCodes = [];
 
-        if (self::hasTableCached('bookings')) {
-            $dateCol = self::hasColumnCached('bookings', 'booking_date')
-                ? 'booking_date'
-                : (self::hasColumnCached('bookings', 'tanggal_booking') ? 'tanggal_booking' : 'created_at');
+        $rows = DB::table('bookings')
+            ->whereBetween('booking_date', [$start->toDateString(), $end->toDateString()])
+            ->whereNotIn('status', [
+                'dibatalkan', 'cancelled', 'batal', 'rejected', 'expired', 'hangus', 'selesai', 'completed', 'lunas', 'paid',
+            ])
+            ->select(['id', 'booking_code', 'booking_source'])
+            ->get();
 
-            $statusCol = self::hasColumnCached('bookings', 'status')
-                ? 'status'
-                : (self::hasColumnCached('bookings', 'status_pengerjaan') ? 'status_pengerjaan' : null);
-
-            $codeCol = self::hasColumnCached('bookings', 'booking_code')
-                ? 'booking_code'
-                : (self::hasColumnCached('bookings', 'kode_booking') ? 'kode_booking' : 'id');
-
-            $query = DB::table('bookings');
-            self::applyDateFilter($query, 'bookings', $dateCol, '>=', $start->toDateString());
-            self::applyDateFilter($query, 'bookings', $dateCol, '<=', $end->toDateString());
-
-            if ($statusCol) {
-                $query->whereNotIn(DB::raw("LOWER(TRIM({$statusCol}))"), [
-                    'dibatalkan', 'cancelled', 'batal', 'rejected', 'expired', 'hangus', 'selesai', 'completed', 'lunas', 'paid',
-                ]);
+        foreach ($rows as $b) {
+            $activeCount++;
+            $src = strtolower((string) ($b->booking_source ?? ''));
+            if (str_contains($src, 'online')) {
+                $onlineCount++;
+            } else {
+                $walkinCount++;
             }
 
-            $selects = ['bookings.id', "bookings.{$codeCol} as code_val"];
-            if (self::hasColumnCached('bookings', 'booking_source')) {
-                $selects[] = 'bookings.booking_source as src_val';
-            } elseif (self::hasColumnCached('bookings', 'source')) {
-                $selects[] = 'bookings.source as src_val';
-            }
-
-            foreach ($query->select($selects)->get() as $b) {
-                $activeCount++;
-                $src = strtolower((string) ($b->src_val ?? ''));
-                if (str_contains($src, 'online')) {
-                    $onlineCount++;
-                } else {
-                    $walkinCount++;
-                }
-
-                if (count($sampleCodes) < 5) {
-                    $sampleCodes[] = $b->code_val ?? ('#' . $b->id);
-                }
+            if (count($sampleCodes) < 5) {
+                $sampleCodes[] = $b->booking_code ?? ('#' . $b->id);
             }
         }
 
@@ -364,22 +276,13 @@ class DailyQuotaService
 
     public static function getUpcomingHolidays(int $limit = 15): array
     {
-        if (!self::hasTableCached('kuota_harians')) {
-            return [];
-        }
+        $todayStr = Carbon::now(self::TZ)->toDateString();
 
-        $todayStr = now(self::TZ)->toDateString();
-        $query = DB::table('kuota_harians')
+        return DB::table('kuota_harians')
             ->whereNotNull('tanggal')
-            ->where('tanggal', '>=', $todayStr);
-
-        if (self::hasColumnCached('kuota_harians', 'is_open')) {
-            $query->where('is_open', 0);
-        } elseif (self::hasColumnCached('kuota_harians', 'status_operasional')) {
-            $query->whereRaw('LOWER(status_operasional) = ?', ['tutup']);
-        }
-
-        return $query->orderBy('tanggal')
+            ->where('tanggal', '>=', $todayStr)
+            ->where('is_open', 0)
+            ->orderBy('tanggal')
             ->limit($limit)
             ->get()
             ->map(function ($row) {
@@ -396,7 +299,7 @@ class DailyQuotaService
 
     public static function isWorkshopCurrentlyOpen(): array
     {
-        $todayStr   = now(self::TZ)->toDateString();
+        $todayStr   = Carbon::now(self::TZ)->toDateString();
         $todayQuota = self::getQuotaForDate($todayStr);
 
         if (!$todayQuota['is_open']) {
@@ -407,10 +310,7 @@ class DailyQuotaService
             ];
         }
 
-        if (
-            class_exists(MonitoringController::class) &&
-            method_exists(MonitoringController::class, 'evaluateOperatingStatus')
-        ) {
+        if (class_exists(MonitoringController::class) && method_exists(MonitoringController::class, 'evaluateOperatingStatus')) {
             try {
                 $status = MonitoringController::evaluateOperatingStatus();
                 if (is_array($status) && array_key_exists('is_open', $status)) {
@@ -424,7 +324,7 @@ class DailyQuotaService
             }
         }
 
-        $nowWib = now(self::TZ);
+        $nowWib = Carbon::now(self::TZ);
         $isOpen = $nowWib->hour >= 8 && $nowWib->hour < 17;
 
         return [
@@ -434,210 +334,115 @@ class DailyQuotaService
         ];
     }
 
+    public static function getQuotasForDateRange(string $startDate, string $endDate): array
+    {
+        $start = Carbon::parse($startDate, self::TZ)->startOfDay();
+        $end   = Carbon::parse($endDate, self::TZ)->startOfDay();
+        if ($end->lt($start)) {
+            $end = $start->copy();
+        }
+
+        $startStr = $start->toDateString();
+        $endStr   = $end->toDateString();
+        $todayStr = Carbon::now(self::TZ)->toDateString();
+        $defaults = self::getGlobalDefaults();
+
+        $overrides = DB::table('kuota_harians')
+            ->whereNotNull('tanggal')
+            ->whereBetween('tanggal', [$startStr, $endStr])
+            ->get()
+            ->keyBy(fn ($r) => substr((string) $r->tanggal, 0, 10));
+
+        $usageRows = DB::table('bookings')
+            ->leftJoin('kendaraans', 'bookings.kendaraan_id', '=', 'kendaraans.id')
+            ->whereBetween('bookings.booking_date', [$startStr, $endStr])
+            ->selectRaw('bookings.booking_date, bookings.booking_type, bookings.status, kendaraans.jumlah_roda, COUNT(*) as total')
+            ->groupBy('bookings.booking_date', 'bookings.booking_type', 'bookings.status', 'kendaraans.jumlah_roda')
+            ->get();
+
+        $usageMap = [];
+        foreach ($usageRows as $row) {
+            $dKey = substr((string) $row->booking_date, 0, 10);
+            if (!isset($usageMap[$dKey])) {
+                $usageMap[$dKey] = self::emptyUsageBucket();
+            }
+            self::accumulateUsage($usageMap[$dKey], $row, (int) $row->total);
+        }
+
+        $todayMode = null;
+        $todayMsg  = null;
+        if (
+            $todayStr >= $startStr && $todayStr <= $endStr
+            && class_exists(MonitoringController::class)
+            && method_exists(MonitoringController::class, 'getWorkshopHours')
+        ) {
+            try {
+                $wsHours   = MonitoringController::getWorkshopHours();
+                $todayMode = (string) ($wsHours['mode_operasi'] ?? 'auto');
+                $todayMsg  = $wsHours['pesan_tutup'] ?? 'Bengkel ditutup sementara oleh SuperAdmin.';
+            } catch (\Throwable $e) {
+            }
+        }
+
+        $results = [];
+        $cursor  = $start->copy();
+        while ($cursor->lte($end)) {
+            $dStr  = $cursor->toDateString();
+            $ov    = $overrides->get($dStr);
+            $usage = $usageMap[$dStr] ?? self::emptyUsageBucket();
+
+            $built = self::buildQuotaPayload($cursor->copy(), $todayStr, $defaults, $ov, $usage, $todayMode, $todayMsg);
+            self::$dateQuotaCache[$dStr] = $built;
+            $results[$dStr] = $built;
+            $cursor->addDay();
+        }
+
+        return $results;
+    }
+
     public static function getQuotaForDate(string $tanggal): array
     {
-        $dateObj  = Carbon::parse($tanggal, self::TZ);
-        $dateStr  = $dateObj->toDateString();
+        $dateObj = Carbon::parse($tanggal, self::TZ);
+        $dateStr = $dateObj->toDateString();
 
         if (isset(self::$dateQuotaCache[$dateStr])) {
             return self::$dateQuotaCache[$dateStr];
         }
 
-        $todayStr = now(self::TZ)->toDateString();
+        $todayStr = Carbon::now(self::TZ)->toDateString();
         $defaults = self::getGlobalDefaults();
+        $ov       = DB::table('kuota_harians')->where('tanggal', $dateStr)->first();
+        $usage    = self::countUsageForDate($dateStr);
 
-        $kuotaServis    = $defaults['kuota_servis'];
-        $kuotaKombo     = $defaults['kuota_kombo'];
-        $isWeeklyClosed = in_array($dateObj->dayOfWeek, $defaults['weekly_closed_days'], true);
-
-        $isOverride  = false;
-        $overrideId  = null;
-        $isOpenDate  = !$isWeeklyClosed;
-        $ruleSource  = $isWeeklyClosed ? 'LIBUR RUTIN MINGGUAN' : 'STANDAR GLOBAL';
-        $catatan     = $isWeeklyClosed ? 'Libur Rutin Mingguan Bengkel' : null;
-
-        if (self::hasTableCached('kuota_harians')) {
-            $row = DB::table('kuota_harians')->where('tanggal', $dateStr)->first();
-            if ($row) {
-                $isOverride  = true;
-                $overrideId  = $row->id;
-                $kuotaServis = max(0, (int) ($row->kuota_servis ?? $kuotaServis));
-                if (self::hasColumnCached('kuota_harians', 'kuota_kombo')) {
-                    $kuotaKombo = max(0, (int) ($row->kuota_kombo ?? $kuotaKombo));
-                }
-
-                if (self::hasColumnCached('kuota_harians', 'is_open')) {
-                    $isOpenDate = (bool) $row->is_open;
-                } elseif (self::hasColumnCached('kuota_harians', 'status_operasional')) {
-                    $isOpenDate = strtolower((string) $row->status_operasional) !== 'tutup';
-                }
-
-                $ruleSource = $isOpenDate ? 'CUSTOM TANGGAL' : 'HARI LIBUR KHUSUS';
-                if (self::hasColumnCached('kuota_harians', 'catatan') && filled($row->catatan)) {
-                    $catatan = $row->catatan;
-                } elseif (!$isOpenDate) {
-                    $catatan = 'Bengkel Libur / Tutup Operasional';
-                }
-            }
-        }
-
-        if (
-            $dateStr === $todayStr &&
-            class_exists(MonitoringController::class) &&
-            method_exists(MonitoringController::class, 'getWorkshopHours')
-        ) {
+        $todayMode = null;
+        $todayMsg  = null;
+        if ($dateStr === $todayStr && class_exists(MonitoringController::class) && method_exists(MonitoringController::class, 'getWorkshopHours')) {
             try {
-                $wsHours = MonitoringController::getWorkshopHours();
-                if (($wsHours['mode_operasi'] ?? 'auto') === 'force_closed') {
-                    $isOpenDate = false;
-                    $ruleSource = 'EMERGENCY LOCK (MENU 02)';
-                    $catatan    = $wsHours['pesan_tutup'] ?? 'Bengkel ditutup sementara oleh SuperAdmin.';
-                }
+                $wsHours   = MonitoringController::getWorkshopHours();
+                $todayMode = (string) ($wsHours['mode_operasi'] ?? 'auto');
+                $todayMsg  = $wsHours['pesan_tutup'] ?? 'Bengkel ditutup sementara oleh SuperAdmin.';
             } catch (\Throwable $e) {
             }
         }
 
-        if (!$isOpenDate) {
-            $kuotaServis = 0;
-            $kuotaKombo  = 0;
-        }
-
-        $usage = self::countUsageForDate($dateStr);
-
-        $sisaServis   = $isOpenDate ? max(0, $kuotaServis - $usage['servis']) : 0;
-        $persenServis = $kuotaServis > 0 ? min(100, (int) round(($usage['servis'] / $kuotaServis) * 100)) : 0;
-
-        $sisaKombo    = $isOpenDate ? max(0, $kuotaKombo - $usage['kombo']) : 0;
-        $persenKombo  = $kuotaKombo > 0 ? min(100, (int) round(($usage['kombo'] / $kuotaKombo) * 100)) : 0;
-
-        $dayName      = $dateObj->translatedFormat('l');
-        $shortDate    = $dateObj->translatedFormat('d M Y');
-        $fullDate     = $dayName . ', ' . $shortDate;
-
-        $result = [
-            'id'                => $overrideId,
-            'tanggal'           => $dateStr,
-            'date_label'        => $fullDate,
-            'hari_label'        => $dayName,
-            'tanggal_label'     => $shortDate,
-            'is_today'          => $dateStr === $todayStr,
-            'is_past'           => $dateStr < $todayStr,
-            'is_future'         => $dateStr > $todayStr,
-            'is_override'       => $isOverride,
-            'is_custom'         => $isOverride,
-            'is_weekly_closed'  => $isWeeklyClosed && !$isOverride,
-            'rule_source'       => $ruleSource,
-            'is_open'           => $isOpenDate,
-            'is_date_enabled'   => $isOpenDate,
-            'catatan'           => $catatan,
-            'kuota_servis'      => $kuotaServis,
-            'terpakai_servis'   => $usage['servis'],
-            'sisa_servis'       => $sisaServis,
-            'persen_servis'     => $persenServis,
-            'kuota_kombo'       => $kuotaKombo,
-            'terpakai_kombo'    => $usage['kombo'],
-            'sisa_kombo'        => $sisaKombo,
-            'persen_kombo'      => $persenKombo,
-            'kuota_cuci'        => 0,
-            'cuci_unlimited'    => true,
-            'terpakai_cuci'     => $usage['cuci'],
-            'cuci_roda_4'       => $usage['cuci_r4'],
-            'cuci_roda_2'       => $usage['cuci_r2'],
-            'sisa_cuci'         => 9999,
-            'persen_cuci'       => 0,
-            'total_unit'        => $usage['total'],
-            'selesai_unit'      => $usage['selesai'],
-            'batal_unit'        => $usage['batal'],
-            'can_accept_servis' => $isOpenDate && $sisaServis > 0,
-            'can_accept_kombo'  => $isOpenDate && $sisaKombo > 0,
-            'can_accept_cuci'   => $isOpenDate,
-        ];
-
+        $result = self::buildQuotaPayload($dateObj, $todayStr, $defaults, $ov, $usage, $todayMode, $todayMsg);
         self::$dateQuotaCache[$dateStr] = $result;
         return $result;
     }
 
     public static function countUsageForDate(string $dateStr): array
     {
-        self::runExpireOverdueThrottled();
+        $counts = self::emptyUsageBucket();
 
-        $counts = [
-            'servis'  => 0,
-            'kombo'   => 0,
-            'cuci'    => 0,
-            'cuci_r4' => 0,
-            'cuci_r2' => 0,
-            'total'   => 0,
-            'selesai' => 0,
-            'batal'   => 0,
-        ];
+        $rows = DB::table('bookings')
+            ->leftJoin('kendaraans', 'bookings.kendaraan_id', '=', 'kendaraans.id')
+            ->where('bookings.booking_date', $dateStr)
+            ->selectRaw('bookings.booking_type, bookings.status, kendaraans.jumlah_roda, COUNT(*) as total')
+            ->groupBy('bookings.booking_type', 'bookings.status', 'kendaraans.jumlah_roda')
+            ->get();
 
-        if (self::hasTableCached('bookings')) {
-            $dateCol = self::hasColumnCached('bookings', 'booking_date')
-                ? 'booking_date'
-                : (self::hasColumnCached('bookings', 'tanggal_booking') ? 'tanggal_booking' : 'created_at');
-
-            $typeCol = self::hasColumnCached('bookings', 'booking_type')
-                ? 'booking_type'
-                : (self::hasColumnCached('bookings', 'jenis_layanan') ? 'jenis_layanan' : null);
-
-            $statusCol = self::hasColumnCached('bookings', 'status')
-                ? 'status'
-                : (self::hasColumnCached('bookings', 'status_pengerjaan') ? 'status_pengerjaan' : null);
-
-            $query = DB::table('bookings');
-            self::applyDateFilter($query, 'bookings', $dateCol, '=', $dateStr);
-
-            $hasKendaraanJoin = self::hasTableCached('kendaraans') && self::hasColumnCached('bookings', 'kendaraan_id');
-            if ($hasKendaraanJoin) {
-                $query->leftJoin('kendaraans', 'bookings.kendaraan_id', '=', 'kendaraans.id');
-            }
-
-            $selects = ['bookings.id'];
-            if ($typeCol) {
-                $selects[] = 'bookings.' . $typeCol . ' as service_type';
-            }
-            if ($statusCol) {
-                $selects[] = 'bookings.' . $statusCol . ' as status_text';
-            }
-            if ($hasKendaraanJoin && self::hasColumnCached('kendaraans', 'jumlah_roda')) {
-                $selects[] = 'kendaraans.jumlah_roda as jumlah_roda';
-            }
-            if ($hasKendaraanJoin && self::hasColumnCached('kendaraans', 'wheel_type')) {
-                $selects[] = 'kendaraans.wheel_type as wheel_type';
-            }
-
-            foreach ($query->select($selects)->get() as $row) {
-                $st    = strtolower(trim((string) ($row->status_text ?? 'pending')));
-                $srv   = strtolower(trim((string) ($row->service_type ?? 'servis')));
-                $roda  = (int) ($row->jumlah_roda ?? 0);
-                $wheel = strtolower(trim((string) ($row->wheel_type ?? ($roda === 2 ? 'roda 2' : 'roda 4'))));
-
-                if (in_array($st, ['dibatalkan', 'cancelled', 'batal', 'rejected', 'expired', 'hangus'], true)) {
-                    $counts['batal']++;
-                    continue;
-                }
-
-                if (in_array($st, ['selesai', 'completed', 'done', 'lunas', 'paid'], true)) {
-                    $counts['selesai']++;
-                }
-
-                if (str_contains($srv, 'kombo') || str_contains($srv, 'combo')) {
-                    $counts['kombo']++;
-                } elseif (str_contains($srv, 'cuci') || str_contains($srv, 'wash')) {
-                    $counts['cuci']++;
-                    if ($roda === 2 || str_contains($wheel, '2')) {
-                        $counts['cuci_r2']++;
-                    } else {
-                        $counts['cuci_r4']++;
-                    }
-                } else {
-                    $counts['servis']++;
-                }
-                $counts['total']++;
-            }
-
-            return $counts;
+        foreach ($rows as $row) {
+            self::accumulateUsage($counts, $row, (int) $row->total);
         }
 
         return $counts;
@@ -645,9 +450,7 @@ class DailyQuotaService
 
     public static function getMonthlyEvaluationReport(?string $monthParam = null): array
     {
-        self::runExpireOverdueThrottled();
-
-        $nowWib   = now(self::TZ);
+        $nowWib   = Carbon::now(self::TZ);
         $todayStr = $nowWib->toDateString();
 
         try {
@@ -664,97 +467,31 @@ class DailyQuotaService
         $nextMonthLbl = $monthStart->copy()->addMonth()->translatedFormat('F Y');
         $defaults     = self::getGlobalDefaults();
 
-        $overridesByDate = [];
-        if (self::hasTableCached('kuota_harians')) {
-            $qRows = DB::table('kuota_harians')
-                ->whereNotNull('tanggal')
-                ->whereBetween('tanggal', [$monthStart->toDateString(), $monthEnd->toDateString()])
-                ->get();
-            foreach ($qRows as $qr) {
-                $overridesByDate[Carbon::parse($qr->tanggal, self::TZ)->toDateString()] = $qr;
-            }
-        }
+        $overridesByDate = DB::table('kuota_harians')
+            ->whereNotNull('tanggal')
+            ->whereBetween('tanggal', [$monthStart->toDateString(), $monthEnd->toDateString()])
+            ->get()
+            ->keyBy(fn ($qr) => substr((string) $qr->tanggal, 0, 10));
 
-        $bookingsByDate = [];
-        if (self::hasTableCached('bookings')) {
-            $dateCol = self::hasColumnCached('bookings', 'booking_date')
-                ? 'booking_date'
-                : (self::hasColumnCached('bookings', 'tanggal_booking') ? 'tanggal_booking' : 'created_at');
-
-            $typeCol = self::hasColumnCached('bookings', 'booking_type')
-                ? 'booking_type'
-                : (self::hasColumnCached('bookings', 'jenis_layanan') ? 'jenis_layanan' : null);
-
-            $statusCol = self::hasColumnCached('bookings', 'status')
-                ? 'status'
-                : (self::hasColumnCached('bookings', 'status_pengerjaan') ? 'status_pengerjaan' : null);
-
-            $codeCol = self::hasColumnCached('bookings', 'booking_code')
-                ? 'booking_code'
-                : (self::hasColumnCached('bookings', 'kode_booking') ? 'kode_booking' : 'id');
-
-            $query = DB::table('bookings');
-            self::applyDateFilter($query, 'bookings', $dateCol, '>=', $monthStart->toDateString());
-            self::applyDateFilter($query, 'bookings', $dateCol, '<=', $monthEnd->toDateString());
-
-            $hasKendaraan = self::hasTableCached('kendaraans') && self::hasColumnCached('bookings', 'kendaraan_id');
-            if ($hasKendaraan) {
-                $query->leftJoin('kendaraans', 'bookings.kendaraan_id', '=', 'kendaraans.id');
-            }
-
-            $selects = [
+        $rows = DB::table('bookings')
+            ->leftJoin('kendaraans', 'bookings.kendaraan_id', '=', 'kendaraans.id')
+            ->whereBetween('bookings.booking_date', [$monthStart->toDateString(), $monthEnd->toDateString()])
+            ->select([
                 'bookings.id',
-                'bookings.' . $dateCol . ' as target_date',
-                'bookings.' . $codeCol . ' as kode_tiket',
-            ];
-            if ($typeCol) $selects[] = 'bookings.' . $typeCol . ' as service_type';
-            if ($statusCol) $selects[] = 'bookings.' . $statusCol . ' as status_text';
-            if (self::hasColumnCached('bookings', 'total_price')) {
-                $selects[] = 'bookings.total_price as booking_price';
-            } elseif (self::hasColumnCached('bookings', 'total_harga')) {
-                $selects[] = 'bookings.total_harga as booking_price';
-            }
-            if ($hasKendaraan && self::hasColumnCached('kendaraans', 'jumlah_roda')) {
-                $selects[] = 'kendaraans.jumlah_roda as jumlah_roda';
-            }
-            if ($hasKendaraan && self::hasColumnCached('kendaraans', 'wheel_type')) {
-                $selects[] = 'kendaraans.wheel_type as wheel_type';
-            }
+                'bookings.booking_date',
+                'bookings.booking_type',
+                'bookings.status',
+                'kendaraans.jumlah_roda',
+            ])
+            ->get();
 
-            $rows = $query->select($selects)->get();
+        $paidByBookingId = self::fetchPaidAmountsByBookingIds($rows->pluck('id')->all());
+        $bookingsByDate  = [];
 
-            $paidByBookingId = [];
-            if ($rows->isNotEmpty() && self::hasTableCached('transaksis') && self::hasColumnCached('transaksis', 'booking_id')) {
-                $trxQuery = DB::table('transaksis')->whereIn('booking_id', $rows->pluck('id')->all());
-
-                $payStatusCol = self::hasColumnCached('transaksis', 'payment_status')
-                    ? 'payment_status'
-                    : (self::hasColumnCached('transaksis', 'status_pembayaran') ? 'status_pembayaran' : null);
-
-                if ($payStatusCol) {
-                    $trxQuery->whereIn(DB::raw("LOWER({$payStatusCol})"), ['lunas', 'paid', 'selesai']);
-                }
-
-                $amountCol = self::hasColumnCached('transaksis', 'total_amount')
-                    ? 'total_amount'
-                    : (self::hasColumnCached('transaksis', 'total_price')
-                        ? 'total_price'
-                        : (self::hasColumnCached('transaksis', 'total_bayar')
-                            ? 'total_bayar'
-                            : (self::hasColumnCached('transaksis', 'total_harga') ? 'total_harga' : null)));
-
-                if ($amountCol) {
-                    foreach ($trxQuery->select(['booking_id', $amountCol . ' as amt'])->get() as $t) {
-                        $paidByBookingId[$t->booking_id] = (int) ($paidByBookingId[$t->booking_id] ?? 0) + (int) $t->amt;
-                    }
-                }
-            }
-
-            foreach ($rows as $b) {
-                $dKey = Carbon::parse($b->target_date, self::TZ)->toDateString();
-                $b->paid_amount = $paidByBookingId[$b->id] ?? null;
-                $bookingsByDate[$dKey][] = $b;
-            }
+        foreach ($rows as $b) {
+            $dKey = substr((string) $b->booking_date, 0, 10);
+            $b->paid_amount = $paidByBookingId[$b->id] ?? 0;
+            $bookingsByDate[$dKey][] = $b;
         }
 
         $dailyRows = [];
@@ -793,7 +530,7 @@ class DailyQuotaService
             $isFuture  = ($dStr > $todayStr);
             $isElapsed = ($dStr <= $todayStr);
 
-            $ov             = $overridesByDate[$dStr] ?? null;
+            $ov             = $overridesByDate->get($dStr);
             $isWeeklyClosed = in_array($cursor->dayOfWeek, $defaults['weekly_closed_days'], true);
             $isOpenDate     = !$isWeeklyClosed;
             $qServis        = $defaults['kuota_servis'];
@@ -801,20 +538,10 @@ class DailyQuotaService
             $catatan        = $isWeeklyClosed ? 'Libur Rutin Mingguan' : null;
 
             if ($ov) {
-                $qServis = max(0, (int) ($ov->kuota_servis ?? $qServis));
-                if (self::hasColumnCached('kuota_harians', 'kuota_kombo')) {
-                    $qKombo = max(0, (int) ($ov->kuota_kombo ?? $qKombo));
-                }
-                if (property_exists($ov, 'is_open')) {
-                    $isOpenDate = (bool) $ov->is_open;
-                } elseif (property_exists($ov, 'status_operasional')) {
-                    $isOpenDate = strtolower((string) $ov->status_operasional) !== 'tutup';
-                }
-                if (property_exists($ov, 'catatan') && filled($ov->catatan)) {
-                    $catatan = $ov->catatan;
-                } elseif (!$isOpenDate) {
-                    $catatan = 'Bengkel Libur / Tutup';
-                }
+                $qServis    = max(0, (int) ($ov->kuota_servis ?? $qServis));
+                $qKombo     = max(0, (int) ($ov->kuota_kombo ?? $qKombo));
+                $isOpenDate = (bool) $ov->is_open;
+                $catatan    = filled($ov->catatan) ? $ov->catatan : (!$isOpenDate ? 'Bengkel Libur / Tutup' : null);
             }
 
             if (!$isOpenDate) {
@@ -839,10 +566,9 @@ class DailyQuotaService
             $dayOmzet   = 0;
 
             foreach ($bookingsByDate[$dStr] ?? [] as $row) {
-                $stRaw  = strtolower(trim((string) ($row->status_text ?? 'pending')));
-                $srvRaw = strtolower(trim((string) ($row->service_type ?? 'servis')));
-                $roda   = (int) ($row->jumlah_roda ?? 0);
-                $wheel  = strtolower(trim((string) ($row->wheel_type ?? ($roda === 2 ? 'roda 2' : 'roda 4'))));
+                $stRaw  = strtolower(trim((string) ($row->status ?? 'pending')));
+                $srvRaw = strtolower(trim((string) ($row->booking_type ?? 'servis')));
+                $roda   = (int) ($row->jumlah_roda ?? 4);
 
                 $isCancelled = in_array($stRaw, ['dibatalkan', 'cancelled', 'batal', 'rejected', 'expired', 'hangus'], true);
                 $isDone      = in_array($stRaw, ['selesai', 'completed', 'done', 'lunas', 'paid'], true);
@@ -853,24 +579,35 @@ class DailyQuotaService
                 }
 
                 $dayTotal++;
-                if ($isDone) $daySelesai++; else $dayProses++;
+                if ($isDone) {
+                    $daySelesai++;
+                } else {
+                    $dayProses++;
+                }
 
                 if (str_contains($srvRaw, 'kombo') || str_contains($srvRaw, 'combo')) {
                     $uKombo++;
-                    if ($isDone) $dKombo++;
+                    if ($isDone) {
+                        $dKombo++;
+                    }
                 } elseif (str_contains($srvRaw, 'cuci') || str_contains($srvRaw, 'wash')) {
                     $uCuci++;
-                    if ($isDone) $dCuci++;
-                    if ($roda === 2 || str_contains($wheel, '2')) $cR2++; else $cR4++;
+                    if ($isDone) {
+                        $dCuci++;
+                    }
+                    if ($roda === 2) {
+                        $cR2++;
+                    } else {
+                        $cR4++;
+                    }
                 } else {
                     $uServis++;
-                    if ($isDone) $dServis++;
+                    if ($isDone) {
+                        $dServis++;
+                    }
                 }
 
-                $nominal = $row->paid_amount ?? (int) ($row->booking_price ?? 0);
-                if ($isDone || $row->paid_amount !== null) {
-                    $dayOmzet += $nominal;
-                }
+                $dayOmzet += (int) $row->paid_amount;
             }
 
             $sisaServis = $isOpenDate ? max(0, $qServis - $uServis) : 0;
@@ -887,9 +624,15 @@ class DailyQuotaService
             $sumCuciR4Month   += $cR4;
             $sumCuciR2Month   += $cR2;
 
-            if ($uServis > $peakServisMonth) $peakServisMonth = $uServis;
-            if ($uKombo > $peakKomboMonth)   $peakKomboMonth  = $uKombo;
-            if ($uCuci > $peakCuciMonth)     $peakCuciMonth   = $uCuci;
+            if ($uServis > $peakServisMonth) {
+                $peakServisMonth = $uServis;
+            }
+            if ($uKombo > $peakKomboMonth) {
+                $peakKomboMonth = $uKombo;
+            }
+            if ($uCuci > $peakCuciMonth) {
+                $peakCuciMonth = $uCuci;
+            }
 
             if ($isElapsed && $isOpenDate) {
                 $activeOperationalDaysPassed++;
@@ -1057,12 +800,11 @@ class DailyQuotaService
 
     public static function getDateOperationalReport(string $tanggal): array
     {
-        self::runExpireOverdueThrottled();
-
         $dateObj  = Carbon::parse($tanggal, self::TZ);
         $dateStr  = $dateObj->toDateString();
-        $todayStr = now(self::TZ)->toDateString();
+        $todayStr = Carbon::now(self::TZ)->toDateString();
         $liveOp   = self::isWorkshopCurrentlyOpen();
+        $appTz    = config('app.timezone', 'UTC');
 
         if ($dateStr > $todayStr) {
             return [
@@ -1090,105 +832,81 @@ class DailyQuotaService
             'kondisi_desc'  => 'Trafik kendaraan masih rendah; slot servis & kombo tersedia luas.',
         ];
 
-        $unitList = [];
-
-        if (self::hasTableCached('bookings')) {
-            $dateCol = self::hasColumnCached('bookings', 'booking_date')
-                ? 'booking_date'
-                : (self::hasColumnCached('bookings', 'tanggal_booking') ? 'tanggal_booking' : 'created_at');
-
-            $typeCol = self::hasColumnCached('bookings', 'booking_type')
-                ? 'booking_type'
-                : (self::hasColumnCached('bookings', 'jenis_layanan') ? 'jenis_layanan' : null);
-
-            $statusCol = self::hasColumnCached('bookings', 'status')
-                ? 'status'
-                : (self::hasColumnCached('bookings', 'status_pengerjaan') ? 'status_pengerjaan' : null);
-
-            $codeCol = self::hasColumnCached('bookings', 'booking_code')
-                ? 'booking_code'
-                : (self::hasColumnCached('bookings', 'kode_booking') ? 'kode_booking' : 'id');
-
-            $query = DB::table('bookings');
-            self::applyDateFilter($query, 'bookings', $dateCol, '=', $dateStr);
-
-            $hasKendaraan = self::hasTableCached('kendaraans') && self::hasColumnCached('bookings', 'kendaraan_id');
-            $hasUser      = self::hasTableCached('users') && self::hasColumnCached('bookings', 'user_id');
-
-            if ($hasKendaraan) $query->leftJoin('kendaraans', 'bookings.kendaraan_id', '=', 'kendaraans.id');
-            if ($hasUser) $query->leftJoin('users', 'bookings.user_id', '=', 'users.id');
-
-            $selects = [
+        $rows = DB::table('bookings')
+            ->leftJoin('kendaraans', 'bookings.kendaraan_id', '=', 'kendaraans.id')
+            ->leftJoin('users', 'bookings.user_id', '=', 'users.id')
+            ->where('bookings.booking_date', $dateStr)
+            ->select([
                 'bookings.id',
-                'bookings.' . $codeCol . ' as kode_tiket',
-                'bookings.created_at as created_at',
-            ];
-            if ($typeCol) $selects[] = 'bookings.' . $typeCol . ' as service_type';
-            if ($statusCol) $selects[] = 'bookings.' . $statusCol . ' as status_text';
-            if (self::hasColumnCached('bookings', 'booking_source')) $selects[] = 'bookings.booking_source as source_text';
-            elseif (self::hasColumnCached('bookings', 'source')) $selects[] = 'bookings.source as source_text';
-            if (self::hasColumnCached('bookings', 'is_walk_in')) $selects[] = 'bookings.is_walk_in as is_walk_in';
-            if (self::hasColumnCached('bookings', 'total_price')) {
-                $selects[] = 'bookings.total_price as booking_price';
-            } elseif (self::hasColumnCached('bookings', 'total_harga')) {
-                $selects[] = 'bookings.total_harga as booking_price';
+                'bookings.booking_code',
+                'bookings.booking_type',
+                'bookings.booking_source',
+                'bookings.booking_time',
+                'bookings.status',
+                'bookings.total_price',
+                'bookings.created_at',
+                'kendaraans.plate_number',
+                'kendaraans.vehicle_name',
+                'kendaraans.jumlah_roda',
+                'users.name as user_name',
+            ])
+            ->orderBy('bookings.id')
+            ->get();
+
+        $paidByBookingId = self::fetchPaidAmountsByBookingIds($rows->pluck('id')->all());
+        $unitList        = [];
+
+        foreach ($rows as $row) {
+            $stRaw   = strtolower(trim((string) ($row->status ?? 'pending')));
+            $srvRaw  = strtolower(trim((string) ($row->booking_type ?? 'servis')));
+            $kodeStr = (string) ($row->booking_code ?? ('#' . $row->id));
+
+            $isWalkIn = str_contains(strtolower((string) ($row->booking_source ?? '')), 'walk')
+                || str_starts_with(strtoupper($kodeStr), 'WLK');
+
+            $srvCategory = 'Servis';
+            if (str_contains($srvRaw, 'kombo') || str_contains($srvRaw, 'combo')) {
+                $srvCategory = 'Kombo';
+            } elseif (str_contains($srvRaw, 'cuci') || str_contains($srvRaw, 'wash')) {
+                $srvCategory = 'Cuci';
             }
-            if ($hasKendaraan) {
-                if (self::hasColumnCached('kendaraans', 'plate_number')) $selects[] = 'kendaraans.plate_number as plate_number';
-                if (self::hasColumnCached('kendaraans', 'vehicle_name')) $selects[] = 'kendaraans.vehicle_name as vehicle_name';
-                if (self::hasColumnCached('kendaraans', 'jumlah_roda')) $selects[] = 'kendaraans.jumlah_roda as jumlah_roda';
-            }
-            if ($hasUser && self::hasColumnCached('users', 'name')) {
-                $selects[] = 'users.name as user_name';
-            }
 
-            $rows = $query->select($selects)->orderBy('bookings.id')->get();
+            $isCancelled = in_array($stRaw, ['dibatalkan', 'cancelled', 'batal', 'rejected', 'expired', 'hangus'], true);
+            $isDone      = in_array($stRaw, ['selesai', 'completed', 'done', 'lunas', 'paid'], true);
 
-            foreach ($rows as $row) {
-                $stRaw   = strtolower(trim((string) ($row->status_text ?? 'menunggu')));
-                $srvRaw  = strtolower(trim((string) ($row->service_type ?? 'servis')));
-                $kodeStr = (string) ($row->kode_tiket ?? ('#' . $row->id));
-
-                $isWalkIn = (bool) ($row->is_walk_in ?? false)
-                    || str_contains(strtolower((string) ($row->source_text ?? '')), 'walk')
-                    || str_starts_with(strtoupper($kodeStr), 'WLK');
-
-                $srvCategory = 'Servis';
-                if (str_contains($srvRaw, 'kombo') || str_contains($srvRaw, 'combo')) {
-                    $srvCategory = 'Kombo';
-                } elseif (str_contains($srvRaw, 'cuci') || str_contains($srvRaw, 'wash')) {
-                    $srvCategory = 'Cuci';
-                }
-
-                $isCancelled = in_array($stRaw, ['dibatalkan', 'cancelled', 'batal', 'rejected', 'expired', 'hangus'], true);
-                $isDone      = in_array($stRaw, ['selesai', 'completed', 'done', 'lunas', 'paid'], true);
-
-                if ($isCancelled) {
-                    $summary['batal_count']++;
+            if ($isCancelled) {
+                $summary['batal_count']++;
+            } else {
+                $summary['total_unit']++;
+                if ($isWalkIn) {
+                    $summary['walkin_count']++;
                 } else {
-                    $summary['total_unit']++;
-                    if ($isWalkIn) $summary['walkin_count']++; else $summary['online_count']++;
-                    if ($isDone) $summary['selesai_count']++; else $summary['proses_count']++;
+                    $summary['online_count']++;
                 }
-
-                $nominal = (int) ($row->booking_price ?? 0);
-                if (!$isCancelled && $isDone) {
-                    $summary['omzet_lunas'] += $nominal;
+                if ($isDone) {
+                    $summary['selesai_count']++;
+                } else {
+                    $summary['proses_count']++;
                 }
-
-                $unitList[] = [
-                    'kode'       => $kodeStr,
-                    'plat'       => strtoupper((string) ($row->plate_number ?? '-')),
-                    'kendaraan'  => (string) ($row->vehicle_name ?? 'Unit Kendaraan'),
-                    'layanan'    => $srvCategory,
-                    'sumber'     => $isWalkIn ? 'Walk-In Kasir' : 'Booking Online',
-                    'status'     => strtoupper((string) ($row->status_text ?? 'MENUNGGU')),
-                    'is_batal'   => $isCancelled,
-                    'is_selesai' => $isDone,
-                    'jam'        => !empty($row->created_at) ? Carbon::parse($row->created_at, self::TZ)->format('H:i') : '-',
-                    'nominal'    => $nominal,
-                ];
+                $summary['omzet_lunas'] += (int) ($paidByBookingId[$row->id] ?? 0);
             }
+
+            $jamLabel = !empty($row->booking_time)
+                ? substr(trim((string) $row->booking_time), 0, 5)
+                : (!empty($row->created_at) ? Carbon::parse($row->created_at, $appTz)->timezone(self::TZ)->format('H:i') : '-');
+
+            $unitList[] = [
+                'kode'       => $kodeStr,
+                'plat'       => strtoupper((string) ($row->plate_number ?? '-')),
+                'kendaraan'  => (string) ($row->vehicle_name ?? 'Unit Kendaraan'),
+                'layanan'    => $srvCategory,
+                'sumber'     => $isWalkIn ? 'Walk-In Kasir' : 'Booking Online',
+                'status'     => strtoupper((string) ($row->status ?? 'PENDING')),
+                'is_batal'   => $isCancelled,
+                'is_selesai' => $isDone,
+                'jam'        => $jamLabel,
+                'nominal'    => (int) ($paidByBookingId[$row->id] ?? $row->total_price ?? 0),
+            ];
         }
 
         $totalPitCap  = max(1, $quota['kuota_servis'] + $quota['kuota_kombo']);
@@ -1230,8 +948,9 @@ class DailyQuotaService
     ): array {
         $dateStr = $tanggal
             ? Carbon::parse($tanggal, self::TZ)->toDateString()
-            : now(self::TZ)->toDateString();
+            : Carbon::now(self::TZ)->toDateString();
 
+        unset(self::$dateQuotaCache[$dateStr]);
         $quota = self::getQuotaForDate($dateStr);
         $srv   = strtolower(trim($jenisLayanan));
 
@@ -1277,6 +996,26 @@ class DailyQuotaService
         ];
     }
 
+    public static function recalculateDate(string $dateStr): array
+    {
+        $normalized = Carbon::parse($dateStr, self::TZ)->toDateString();
+        unset(self::$dateQuotaCache[$normalized]);
+
+        $usage = self::countUsageForDate($normalized);
+
+        $row = DB::table('kuota_harians')->where('tanggal', $normalized)->first();
+        if ($row) {
+            DB::table('kuota_harians')->where('id', $row->id)->update([
+                'terpakai_servis' => $usage['servis'],
+                'terpakai_kombo'  => $usage['kombo'],
+                'terpakai_cuci'   => $usage['cuci'],
+                'updated_at'      => now(),
+            ]);
+        }
+
+        return $usage;
+    }
+
     public static function recordUsage(
         string|\DateTimeInterface|null $tanggal = null,
         string $jenisLayanan = 'servis',
@@ -1284,33 +1023,179 @@ class DailyQuotaService
     ): array {
         $dateStr = $tanggal
             ? Carbon::parse($tanggal, self::TZ)->toDateString()
-            : now(self::TZ)->toDateString();
+            : Carbon::now(self::TZ)->toDateString();
 
-        unset(self::$dateQuotaCache[$dateStr]);
-        $usage = self::countUsageForDate($dateStr);
+        return self::recalculateDate($dateStr);
+    }
 
-        if (self::hasTableCached('kuota_harians')) {
-            $row = DB::table('kuota_harians')->where('tanggal', $dateStr)->first();
-            if ($row) {
-                $update = [];
-                if (self::hasColumnCached('kuota_harians', 'terpakai_servis')) {
-                    $update['terpakai_servis'] = $usage['servis'];
-                }
-                if (self::hasColumnCached('kuota_harians', 'terpakai_kombo')) {
-                    $update['terpakai_kombo'] = $usage['kombo'];
-                }
-                if (self::hasColumnCached('kuota_harians', 'terpakai_cuci')) {
-                    $update['terpakai_cuci'] = $usage['cuci'];
-                }
-                if (self::hasColumnCached('kuota_harians', 'updated_at')) {
-                    $update['updated_at'] = now(self::TZ);
-                }
-                if (!empty($update)) {
-                    DB::table('kuota_harians')->where('id', $row->id)->update($update);
-                }
+    private static function emptyUsageBucket(): array
+    {
+        return [
+            'servis'  => 0,
+            'kombo'   => 0,
+            'cuci'    => 0,
+            'cuci_r4' => 0,
+            'cuci_r2' => 0,
+            'total'   => 0,
+            'selesai' => 0,
+            'batal'   => 0,
+        ];
+    }
+
+    private static function accumulateUsage(array &$counts, object $row, int $qty): void
+    {
+        $st   = strtolower(trim((string) ($row->status ?? 'pending')));
+        $srv  = strtolower(trim((string) ($row->booking_type ?? 'servis')));
+        $roda = (int) ($row->jumlah_roda ?? 4);
+
+        if (in_array($st, ['dibatalkan', 'cancelled', 'batal', 'rejected', 'expired', 'hangus'], true)) {
+            $counts['batal'] += $qty;
+            return;
+        }
+
+        if (in_array($st, ['selesai', 'completed', 'done', 'lunas', 'paid'], true)) {
+            $counts['selesai'] += $qty;
+        }
+
+        if (str_contains($srv, 'kombo') || str_contains($srv, 'combo')) {
+            $counts['kombo'] += $qty;
+        } elseif (str_contains($srv, 'cuci') || str_contains($srv, 'wash')) {
+            $counts['cuci'] += $qty;
+            if ($roda === 2) {
+                $counts['cuci_r2'] += $qty;
+            } else {
+                $counts['cuci_r4'] += $qty;
+            }
+        } else {
+            $counts['servis'] += $qty;
+        }
+
+        $counts['total'] += $qty;
+    }
+
+    private static function buildQuotaPayload(
+        Carbon $dateObj,
+        string $todayStr,
+        array $defaults,
+        ?object $ov,
+        array $usage,
+        ?string $todayMode,
+        ?string $todayMsg
+    ): array {
+        $dateStr        = $dateObj->toDateString();
+        $kuotaServis    = $defaults['kuota_servis'];
+        $kuotaKombo     = $defaults['kuota_kombo'];
+        $isWeeklyClosed = in_array($dateObj->dayOfWeek, $defaults['weekly_closed_days'], true);
+
+        $isOverride = false;
+        $overrideId = null;
+        $isOpenDate = !$isWeeklyClosed;
+        $ruleSource = $isWeeklyClosed ? 'LIBUR RUTIN MINGGUAN' : 'STANDAR GLOBAL';
+        $catatan    = $isWeeklyClosed ? 'Libur Rutin Mingguan Bengkel' : null;
+
+        if ($ov) {
+            $isOverride  = true;
+            $overrideId  = $ov->id;
+            $kuotaServis = max(0, (int) ($ov->kuota_servis ?? $kuotaServis));
+            $kuotaKombo  = max(0, (int) ($ov->kuota_kombo ?? $kuotaKombo));
+            $isOpenDate  = (bool) $ov->is_open;
+            $ruleSource  = $isOpenDate ? 'CUSTOM TANGGAL' : 'HARI LIBUR KHUSUS';
+            $catatan     = filled($ov->catatan) ? $ov->catatan : (!$isOpenDate ? 'Bengkel Libur / Tutup Operasional' : null);
+        }
+
+        if ($dateStr === $todayStr && $todayMode !== null) {
+            if ($todayMode === 'force_closed') {
+                $isOpenDate = false;
+                $ruleSource = 'EMERGENCY LOCK (MENU 02)';
+                $catatan    = $todayMsg ?: 'Bengkel ditutup sementara oleh SuperAdmin.';
+            } elseif ($todayMode === 'force_open' && !$isOverride) {
+                $isOpenDate = true;
+                $ruleSource = 'FORCE OPEN (MENU 02)';
+                $catatan    = null;
             }
         }
 
-        return $usage;
+        if (!$isOpenDate) {
+            $kuotaServis = 0;
+            $kuotaKombo  = 0;
+        }
+
+        $sisaServis   = $isOpenDate ? max(0, $kuotaServis - $usage['servis']) : 0;
+        $persenServis = $kuotaServis > 0 ? min(100, (int) round(($usage['servis'] / $kuotaServis) * 100)) : 0;
+
+        $sisaKombo    = $isOpenDate ? max(0, $kuotaKombo - $usage['kombo']) : 0;
+        $persenKombo  = $kuotaKombo > 0 ? min(100, (int) round(($usage['kombo'] / $kuotaKombo) * 100)) : 0;
+
+        $dayName   = $dateObj->translatedFormat('l');
+        $shortDate = $dateObj->translatedFormat('d M Y');
+
+        return [
+            'id'                => $overrideId,
+            'tanggal'           => $dateStr,
+            'date_label'        => $dayName . ', ' . $shortDate,
+            'hari_label'        => $dayName,
+            'tanggal_label'     => $shortDate,
+            'is_today'          => $dateStr === $todayStr,
+            'is_past'           => $dateStr < $todayStr,
+            'is_future'         => $dateStr > $todayStr,
+            'is_override'       => $isOverride,
+            'is_custom'         => $isOverride,
+            'is_weekly_closed'  => $isWeeklyClosed && !$isOverride,
+            'rule_source'       => $ruleSource,
+            'is_open'           => $isOpenDate,
+            'is_date_enabled'   => $isOpenDate,
+            'catatan'           => $catatan,
+            'kuota_servis'      => $kuotaServis,
+            'terpakai_servis'   => $usage['servis'],
+            'sisa_servis'       => $sisaServis,
+            'persen_servis'     => $persenServis,
+            'kuota_kombo'       => $kuotaKombo,
+            'terpakai_kombo'    => $usage['kombo'],
+            'sisa_kombo'        => $sisaKombo,
+            'persen_kombo'      => $persenKombo,
+            'kuota_cuci'        => 0,
+            'cuci_unlimited'    => true,
+            'terpakai_cuci'     => $usage['cuci'],
+            'cuci_roda_4'       => $usage['cuci_r4'],
+            'cuci_roda_2'       => $usage['cuci_r2'],
+            'sisa_cuci'         => self::UNLIMITED_CUCI,
+            'persen_cuci'       => 0,
+            'total_unit'        => $usage['total'],
+            'selesai_unit'      => $usage['selesai'],
+            'batal_unit'        => $usage['batal'],
+            'can_accept_servis' => $isOpenDate && $sisaServis > 0,
+            'can_accept_kombo'  => $isOpenDate && $sisaKombo > 0,
+            'can_accept_cuci'   => $isOpenDate,
+        ];
+    }
+
+    private static function fetchPaidAmountsByBookingIds(array $bookingIds): array
+    {
+        if (empty($bookingIds)) {
+            return [];
+        }
+
+        $rows = DB::table('transaksis')
+            ->whereIn('booking_id', $bookingIds)
+            ->select(['booking_id', 'payment_status', 'paid_at', 'total_amount', 'subtotal'])
+            ->get();
+
+        $paidByBookingId = [];
+        foreach ($rows as $t) {
+            $st     = strtolower(trim((string) ($t->payment_status ?? '')));
+            $isPaid = in_array($st, ['paid', 'lunas', 'selesai'], true)
+                || ($t->paid_at !== null && !in_array($st, ['rejected', 'pending_verification'], true));
+
+            if (!$isPaid) {
+                continue;
+            }
+
+            $amt = (int) ($t->total_amount ?: $t->subtotal ?: 0);
+            if ($amt > 0) {
+                $paidByBookingId[$t->booking_id] = ($paidByBookingId[$t->booking_id] ?? 0) + $amt;
+            }
+        }
+
+        return $paidByBookingId;
     }
 }

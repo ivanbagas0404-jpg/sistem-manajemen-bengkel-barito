@@ -4,34 +4,31 @@ namespace App\Http\Controllers\SuperAdmin;
 
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
+use App\Models\KuotaHarian;
 use App\Services\DailyQuotaService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 
 class KuotaHarianController extends Controller
 {
     public function index(Request $request)
     {
-        $nowWib = now(DailyQuotaService::TZ);
-        $todayWib = $nowWib->toDateString();
+        $nowWib         = now(DailyQuotaService::TZ);
+        $todayWib       = $nowWib->toDateString();
+        $endWib         = $nowWib->copy()->addDays(13)->toDateString();
         $globalDefaults = DailyQuotaService::getGlobalDefaults();
-        $defaults = $globalDefaults;
-        $todayQuota = DailyQuotaService::getQuotaForDate($todayWib);
-        $today = $todayQuota;
+        $defaults       = $globalDefaults;
 
-        $scheduleList = [];
-        for ($i = 0; $i < 14; $i++) {
-            $dStr = $nowWib->copy()->addDays($i)->toDateString();
-            $scheduleList[] = DailyQuotaService::getQuotaForDate($dStr);
-        }
+        $rangeQuotas  = DailyQuotaService::getQuotasForDateRange($todayWib, $endWib);
+        $scheduleList = array_values($rangeQuotas);
+        $todayQuota   = $rangeQuotas[$todayWib];
+        $today        = $todayQuota;
 
         $selectedMonth = $request->query('bulan', $nowWib->format('Y-m'));
         $monthlyReport = DailyQuotaService::getMonthlyEvaluationReport($selectedMonth);
-        $holidays = DailyQuotaService::getUpcomingHolidays(15);
+        $holidays      = DailyQuotaService::getUpcomingHolidays(15);
 
         return view('superadmin.03-kuota.index', compact(
             'todayQuota',
@@ -48,17 +45,17 @@ class KuotaHarianController extends Controller
     public function updateGlobal(Request $request)
     {
         $validated = $request->validate([
-            'kuota_servis' => 'required|integer|min:0|max:500',
-            'kuota_kombo' => 'required|integer|min:0|max:500',
-            'auto_lock_on_zero' => 'nullable|boolean',
-            'apply_today' => 'nullable|boolean',
-            'weekly_closed_days' => 'nullable|array',
+            'kuota_servis'         => 'required|integer|min:0|max:500',
+            'kuota_kombo'          => 'required|integer|min:0|max:500',
+            'auto_lock_on_zero'    => 'nullable|boolean',
+            'apply_today'          => 'nullable|boolean',
+            'weekly_closed_days'   => 'nullable|array',
             'weekly_closed_days.*' => 'integer|min:0|max:6',
         ]);
 
-        $oldDefaults = DailyQuotaService::getGlobalDefaults();
-        $kuotaServis = (int) $validated['kuota_servis'];
-        $kuotaKombo = (int) $validated['kuota_kombo'];
+        $oldDefaults      = DailyQuotaService::getGlobalDefaults();
+        $kuotaServis      = (int) $validated['kuota_servis'];
+        $kuotaKombo       = (int) $validated['kuota_kombo'];
         $weeklyClosedDays = $request->has('weekly_closed_days_submitted')
             ? ($validated['weekly_closed_days'] ?? [])
             : null;
@@ -80,11 +77,11 @@ class KuotaHarianController extends Controller
             'GLOBAL-QUOTA',
             [
                 'kuota_servis' => $oldDefaults['kuota_servis'] ?? null,
-                'kuota_kombo' => $oldDefaults['kuota_kombo'] ?? null,
+                'kuota_kombo'  => $oldDefaults['kuota_kombo'] ?? null,
             ],
             [
                 'kuota_servis' => $kuotaServis,
-                'kuota_kombo' => $kuotaKombo,
+                'kuota_kombo'  => $kuotaKombo,
             ]
         );
 
@@ -98,16 +95,16 @@ class KuotaHarianController extends Controller
         $defaults = DailyQuotaService::getGlobalDefaults();
 
         $validated = $request->validate([
-            'tanggal' => 'required|date',
+            'tanggal'      => 'required|date',
             'kuota_servis' => 'required|integer|min:0|max:500',
-            'kuota_kombo' => 'required|integer|min:0|max:500',
-            'is_open' => 'required|in:0,1',
-            'catatan' => 'nullable|string|max:255',
+            'kuota_kombo'  => 'required|integer|min:0|max:500',
+            'is_open'      => 'required|in:0,1',
+            'catatan'      => 'nullable|string|max:255',
         ]);
 
-        $isOpen = (string) $validated['is_open'] === '1';
+        $isOpen      = (string) $validated['is_open'] === '1';
         $kuotaServis = (int) $validated['kuota_servis'];
-        $kuotaKombo = (int) ($validated['kuota_kombo'] ?? $defaults['kuota_kombo']);
+        $kuotaKombo  = (int) ($validated['kuota_kombo'] ?? $defaults['kuota_kombo']);
 
         DailyQuotaService::setDateQuota(
             $validated['tanggal'],
@@ -130,16 +127,16 @@ class KuotaHarianController extends Controller
             (string) $validated['tanggal'],
             null,
             [
-                'is_open' => $isOpen,
+                'is_open'      => $isOpen,
                 'kuota_servis' => $kuotaServis,
-                'kuota_kombo' => $kuotaKombo,
+                'kuota_kombo'  => $kuotaKombo,
             ]
         );
 
         $impactNotice = '';
         if (!$isOpen) {
-            $impact = DailyQuotaService::checkBookingImpact($validated['tanggal'], $validated['tanggal']);
-            $affectedCount = (int) ($impact['total_affected'] ?? $impact['count'] ?? 0);
+            $impact        = DailyQuotaService::checkBookingImpact($validated['tanggal'], $validated['tanggal']);
+            $affectedCount = (int) ($impact['active_count'] ?? 0);
             if ($affectedCount > 0) {
                 $impactNotice = " Catatan: Terdapat {$affectedCount} booking aktif pada tanggal tersebut yang perlu dijadwalkan ulang oleh kasir.";
             }
@@ -153,11 +150,11 @@ class KuotaHarianController extends Controller
     public function storeHoliday(Request $request)
     {
         $validated = $request->validate([
-            'tanggal_mulai' => 'required|date',
+            'tanggal_mulai'   => 'required|date',
             'tanggal_selesai' => 'nullable|date|after_or_equal:tanggal_mulai',
-            'catatan' => 'nullable|string|max:255',
+            'catatan'         => 'nullable|string|max:255',
         ], [
-            'tanggal_mulai.required' => 'Tanggal mulai libur wajib diisi.',
+            'tanggal_mulai.required'         => 'Tanggal mulai libur wajib diisi.',
             'tanggal_selesai.after_or_equal' => 'Tanggal selesai libur tidak boleh lebih awal dari tanggal mulai.',
         ]);
 
@@ -183,8 +180,8 @@ class KuotaHarianController extends Controller
             ['days_count' => $daysCount, 'catatan' => $validated['catatan'] ?? null]
         );
 
-        $affectedCount = (int) ($impact['total_affected'] ?? $impact['count'] ?? 0);
-        $impactNotice = $affectedCount > 0
+        $affectedCount = (int) ($impact['active_count'] ?? 0);
+        $impactNotice  = $affectedCount > 0
             ? " Perhatian: Ditemukan {$affectedCount} tiket booking aktif pada rentang tanggal ini untuk segera dikonfirmasi ulang."
             : '';
 
@@ -195,68 +192,78 @@ class KuotaHarianController extends Controller
 
     public function toggleOpen(int|string $kuota)
     {
-        if (Schema::hasTable('kuota_harians')) {
-            $row = DB::table('kuota_harians')->where('id', $kuota)->first();
-            if ($row) {
-                $defaults = DailyQuotaService::getGlobalDefaults();
-                $oldState = (bool) ($row->is_open ?? true);
-                $newState = !$oldState;
-                $update = [];
-
-                if (Schema::hasColumn('kuota_harians', 'is_open')) {
-                    $update['is_open'] = $newState ? 1 : 0;
-                }
-                if (Schema::hasColumn('kuota_harians', 'status_operasional')) {
-                    $update['status_operasional'] = $newState ? 'buka' : 'tutup';
-                }
-                if (Schema::hasColumn('kuota_harians', 'updated_at')) {
-                    $update['updated_at'] = now(DailyQuotaService::TZ);
-                }
-                if ($newState && (int) ($row->kuota_servis ?? 0) === 0) {
-                    $update['kuota_servis'] = $defaults['kuota_servis'];
-                    if (Schema::hasColumn('kuota_harians', 'kuota_kombo')) {
-                        $update['kuota_kombo'] = $defaults['kuota_kombo'];
-                    }
-                }
-                if (!empty($update)) {
-                    DB::table('kuota_harians')->where('id', $row->id)->update($update);
-                }
-
-                $this->flushQuotaCache((string) ($row->tanggal ?? ''));
-
-                $this->recordAudit(
-                    'TOGGLE_STATUS_TANGGAL',
-                    "Mengubah status operasional tanggal {$row->tanggal} menjadi " . ($newState ? 'BUKA' : 'TUTUP') . '.',
-                    (string) ($row->tanggal ?? $row->id),
-                    ['is_open' => $oldState],
-                    ['is_open' => $newState],
-                    (int) $row->id
-                );
-            }
+        $row = KuotaHarian::find($kuota);
+        if (!$row) {
+            return redirect()->back()->with('error', 'Data kuota tanggal tidak ditemukan.');
         }
+
+        if ($row->isGlobalDefault()) {
+            return redirect()->back()->with('error', 'Baris konfigurasi Global Default tidak boleh ditutup melalui tombol ini.');
+        }
+
+        $defaults                = DailyQuotaService::getGlobalDefaults();
+        $oldState                = (bool) $row->is_open;
+        $newState                = !$oldState;
+        $row->is_open            = $newState;
+        $row->status_operasional = $newState ? 'buka' : 'tutup';
+
+        if ($newState && (int) $row->kuota_servis === 0) {
+            $row->kuota_servis = (int) ($defaults['kuota_servis'] ?? 10);
+            $row->kuota_kombo  = (int) ($defaults['kuota_kombo'] ?? 5);
+        }
+
+        $row->save();
+
+        $dateStr = $row->tanggal?->toDateString() ?? '';
+        $this->flushQuotaCache($dateStr);
+
+        $this->recordAudit(
+            'TOGGLE_STATUS_TANGGAL',
+            "Mengubah status operasional tanggal {$dateStr} menjadi " . ($newState ? 'BUKA' : 'TUTUP') . '.',
+            $dateStr !== '' ? $dateStr : (string) $row->id,
+            ['is_open' => $oldState],
+            ['is_open' => $newState],
+            (int) $row->id
+        );
 
         return redirect()->back()->with('success', 'Status operasional tanggal berhasil diubah.');
     }
 
     public function destroy(int|string $kuota)
     {
-        if (Schema::hasTable('kuota_harians')) {
-            $row = DB::table('kuota_harians')->where('id', $kuota)->first();
-            DB::table('kuota_harians')->where('id', $kuota)->delete();
-
-            $this->flushQuotaCache((string) ($row->tanggal ?? ''));
-
-            if ($row) {
-                $this->recordAudit(
-                    'HAPUS_OVERRIDE_KUOTA',
-                    "Menghapus override/libur tanggal {$row->tanggal} (kembali mengikuti Aturan Global).",
-                    (string) ($row->tanggal ?? $row->id),
-                    ['is_open' => (bool) ($row->is_open ?? true), 'kuota_servis' => (int) ($row->kuota_servis ?? 0)],
-                    null,
-                    (int) $row->id
-                );
-            }
+        $row = KuotaHarian::find($kuota);
+        if (!$row) {
+            return redirect()->back()->with('error', 'Data override kuota tidak ditemukan.');
         }
+
+        if ($row->isGlobalDefault()) {
+            return redirect()->back()->with('error', 'Baris konfigurasi Global Default dilindungi dan tidak dapat dihapus.');
+        }
+
+        $activeBookings = $row->bookings()->activePit()->count();
+        if ($activeBookings > 0) {
+            return redirect()->back()->with('error', "Tidak dapat menghapus tanggal ini karena masih ada {$activeBookings} booking aktif yang terhubung. Gunakan ubah kuota atau jadwalkan ulang terlebih dahulu.");
+        }
+
+        $dateStr     = $row->tanggal?->toDateString() ?? '';
+        $oldSnapshot = [
+            'is_open'      => (bool) $row->is_open,
+            'kuota_servis' => (int) $row->kuota_servis,
+            'kuota_kombo'  => (int) $row->kuota_kombo,
+        ];
+        $targetId = (int) $row->id;
+
+        $row->delete();
+        $this->flushQuotaCache($dateStr);
+
+        $this->recordAudit(
+            'HAPUS_OVERRIDE_KUOTA',
+            "Menghapus override/libur tanggal {$dateStr} (kembali mengikuti Aturan Global).",
+            $dateStr !== '' ? $dateStr : (string) $targetId,
+            $oldSnapshot,
+            null,
+            $targetId
+        );
 
         return redirect()->back()->with('success', 'Override / hari libur dihapus dan kembali mengikuti Aturan Global.');
     }
@@ -264,7 +271,7 @@ class KuotaHarianController extends Controller
     public function checkDateImpact(Request $request)
     {
         $start = $request->query('start');
-        $end = $request->query('end');
+        $end   = $request->query('end');
 
         if (!$start) {
             return response()->json(['ok' => false, 'has_impact' => false]);
@@ -277,36 +284,57 @@ class KuotaHarianController extends Controller
 
     public function historyDetail(Request $request)
     {
-        $date = $request->query('date', now(DailyQuotaService::TZ)->toDateString());
+        $date   = $request->query('date', now(DailyQuotaService::TZ)->toDateString());
         $report = DailyQuotaService::getDateOperationalReport($date);
 
         return response()->json([
-            'ok' => true,
+            'ok'     => true,
             'report' => $report,
+        ]);
+    }
+
+    public function liveStatusPublic(Request $request)
+    {
+        $date  = (string) $request->query('date', now(DailyQuotaService::TZ)->toDateString());
+        $quota = DailyQuotaService::getQuotaForDate($date);
+
+        return response()->json([
+            'ok'        => true,
+            'quota'     => [
+                'tanggal'        => $date,
+                'is_open'        => (bool) ($quota['is_open'] ?? false),
+                'sisa_servis'    => (int) ($quota['sisa_servis'] ?? 0),
+                'kuota_servis'   => (int) ($quota['kuota_servis'] ?? 0),
+                'sisa_kombo'     => (int) ($quota['sisa_kombo'] ?? 0),
+                'kuota_kombo'    => (int) ($quota['kuota_kombo'] ?? 0),
+                'cuci_unlimited' => true,
+                'catatan'        => $quota['catatan'] ?? null,
+            ],
+            'synced_at' => now(DailyQuotaService::TZ)->format('H:i:s') . ' WIB',
         ]);
     }
 
     public function liveStatus(Request $request)
     {
-        $date = $request->query('date', now(DailyQuotaService::TZ)->toDateString());
+        $date          = $request->query('date', now(DailyQuotaService::TZ)->toDateString());
         $selectedMonth = $request->query('bulan', now(DailyQuotaService::TZ)->format('Y-m'));
-        $quota = DailyQuotaService::getQuotaForDate($date);
+        $quota         = DailyQuotaService::getQuotaForDate($date);
         $monthlyReport = DailyQuotaService::getMonthlyEvaluationReport($selectedMonth);
 
         return response()->json([
-            'ok' => true,
-            'quota' => $quota,
+            'ok'             => true,
+            'quota'          => $quota,
             'monthly_report' => $monthlyReport,
-            'synced_at' => now(DailyQuotaService::TZ)->format('H:i:s') . ' WIB',
+            'synced_at'      => now(DailyQuotaService::TZ)->format('H:i:s') . ' WIB',
         ]);
     }
 
     public function exportMonthlyPdf(Request $request)
     {
-        $selectedMonth = $request->query('bulan', now(DailyQuotaService::TZ)->format('Y-m'));
-        $monthlyReport = DailyQuotaService::getMonthlyEvaluationReport($selectedMonth);
+        $selectedMonth  = $request->query('bulan', now(DailyQuotaService::TZ)->format('Y-m'));
+        $monthlyReport  = DailyQuotaService::getMonthlyEvaluationReport($selectedMonth);
         $globalDefaults = DailyQuotaService::getGlobalDefaults();
-        $printedAt = now(DailyQuotaService::TZ)->translatedFormat('d F Y • H:i') . ' WIB';
+        $printedAt      = now(DailyQuotaService::TZ)->translatedFormat('d F Y • H:i') . ' WIB';
 
         $actorId = Auth::guard('superadmin')->id() ?? Auth::id();
         AuditLog::record(
@@ -323,20 +351,20 @@ class KuotaHarianController extends Controller
         $domPdfFacade = 'Barryvdh\\DomPDF\\Facade\\Pdf';
         if (class_exists($domPdfFacade)) {
             $pdf = $domPdfFacade::loadView('superadmin.03-kuota.pdf-monthly', [
-                'monthlyReport' => $monthlyReport,
+                'monthlyReport'  => $monthlyReport,
                 'globalDefaults' => $globalDefaults,
-                'printedAt' => $printedAt,
-                'isDomPdf' => true,
+                'printedAt'      => $printedAt,
+                'isDomPdf'       => true,
             ])->setPaper('a4', 'landscape');
 
             return $pdf->download('Laporan-Analisa-Kuota-' . $monthlyReport['month_key'] . '.pdf');
         }
 
         return view('superadmin.03-kuota.pdf-monthly', [
-            'monthlyReport' => $monthlyReport,
+            'monthlyReport'  => $monthlyReport,
             'globalDefaults' => $globalDefaults,
-            'printedAt' => $printedAt,
-            'isDomPdf' => false,
+            'printedAt'      => $printedAt,
+            'isDomPdf'       => false,
         ]);
     }
 
@@ -344,11 +372,12 @@ class KuotaHarianController extends Controller
     {
         Cache::forget('daily_quota_global_defaults');
         Cache::forget('workshop_hours_config_v1');
+        DailyQuotaService::flushRequestMemo();
 
         if ($startDate !== null && $startDate !== '') {
             try {
                 $start = Carbon::parse($startDate, DailyQuotaService::TZ)->startOfDay();
-                $end = ($endDate !== null && $endDate !== '')
+                $end   = ($endDate !== null && $endDate !== '')
                     ? Carbon::parse($endDate, DailyQuotaService::TZ)->startOfDay()
                     : $start->copy();
 

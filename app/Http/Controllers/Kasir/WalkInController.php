@@ -8,6 +8,7 @@ use App\Models\AuditLog;
 use App\Models\Booking;
 use App\Models\BookingItem;
 use App\Models\Kendaraan;
+use App\Models\KuotaHarian;
 use App\Models\Layanan;
 use App\Models\TipeKendaraan;
 use App\Models\User;
@@ -139,7 +140,6 @@ class WalkInController extends Controller
             'booking_type.required' => 'Silakan pilih jenis layanan yang diinginkan pelanggan.',
         ]);
 
-        // Standarkan ejaan 'Combo' agar seragam antara Online & Walk-In; Roda 2 wajib 'Cuci'
         $wheelType      = $validated['wheel_type'];
         $jumlahRoda     = $wheelType === 'Roda 2' ? 2 : 4;
         $rawType        = $validated['booking_type'] === 'Kombo' ? 'Combo' : $validated['booking_type'];
@@ -159,7 +159,6 @@ class WalkInController extends Controller
 
         $userCols        = $this->tableColumns('users');
         $kendaraanCols   = $this->tableColumns('kendaraans');
-        $bookingCols     = $this->tableColumns('bookings');
         $hasLayananTable = !empty($this->tableColumns('layanans'));
         $hasItemTable    = !empty($this->tableColumns('booking_items'));
 
@@ -167,7 +166,7 @@ class WalkInController extends Controller
             ?? Auth::guard('superadmin')->id()
             ?? Auth::id();
 
-        $lock = Cache::lock('walkin_booking_store_' . $todayWib, 10);
+        $lock = Cache::lock('booking_quota_lock_' . $todayWib, 10);
 
         try {
             $booking = $lock->block(5, function () use (
@@ -188,7 +187,6 @@ class WalkInController extends Controller
                 $techNotes,
                 $userCols,
                 $kendaraanCols,
-                $bookingCols,
                 $hasLayananTable,
                 $hasItemTable,
                 $operatorId
@@ -211,7 +209,6 @@ class WalkInController extends Controller
                     $techNotes,
                     $userCols,
                     $kendaraanCols,
-                    $bookingCols,
                     $hasLayananTable,
                     $hasItemTable,
                     $operatorId
@@ -220,6 +217,8 @@ class WalkInController extends Controller
                     if (!$availability['allowed']) {
                         throw new RuntimeException($availability['message']);
                     }
+
+                    $kuotaRow = KuotaHarian::ensureRowForDate($todayWib);
 
                     $existingVehicle = Kendaraan::whereIn('plate_number', $plateVariants)
                         ->lockForUpdate()
@@ -349,72 +348,31 @@ class WalkInController extends Controller
                     $nowWib = now(DailyQuotaService::TZ);
                     do {
                         $bookingCode = 'WLK-' . $nowWib->format('ymd') . '-' . strtoupper(Str::random(4));
-                    } while (in_array('booking_code', $bookingCols, true) && Booking::where('booking_code', $bookingCode)->exists());
+                    } while (Booking::where('booking_code', $bookingCode)->exists());
 
-                    $queueNumber = $this->generateWalkInQueueNumber($todayWib, $bookingType, $bookingCols);
-                    $kuotaRow    = DB::table('kuota_harians')->where('tanggal', $todayWib)->first();
-
+                    $queueNumber       = $this->generateWalkInQueueNumber($todayWib, $bookingType);
                     $combinedComplaint = collect([$complaintText, $techNotes !== '' ? 'Catatan Unit: ' . $techNotes : ''])
                         ->filter()
                         ->join(' | ');
 
-                    $newBooking = new Booking();
-                    if (in_array('kuota_harian_id', $bookingCols, true) && $kuotaRow) {
-                        $newBooking->kuota_harian_id = $kuotaRow->id;
-                    }
-                    if (in_array('booking_code', $bookingCols, true)) {
-                        $newBooking->booking_code = $bookingCode;
-                    }
-                    if (in_array('queue_number', $bookingCols, true)) {
-                        $newBooking->queue_number = $queueNumber;
-                    }
-                    if (in_array('nomor_antrean', $bookingCols, true)) {
-                        $newBooking->nomor_antrean = $queueNumber;
-                    }
-                    if (in_array('booking_source', $bookingCols, true)) {
-                        $newBooking->booking_source = 'Walk-in (Kasir)';
-                    }
-                    if (in_array('user_id', $bookingCols, true)) {
-                        $newBooking->user_id = $customer->id;
-                    }
-                    if (in_array('vehicle_id', $bookingCols, true)) {
-                        $newBooking->vehicle_id = $vehicle->id;
-                    }
-                    if (in_array('kendaraan_id', $bookingCols, true)) {
-                        $newBooking->kendaraan_id = $vehicle->id;
-                    }
-                    if (in_array('layanan_id', $bookingCols, true) && $selectedLayanan) {
-                        $newBooking->layanan_id = $selectedLayanan->id;
-                    }
-                    if (in_array('booking_type', $bookingCols, true)) {
-                        $newBooking->booking_type = $bookingType;
-                    }
-                    if (in_array('booking_date', $bookingCols, true)) {
-                        $newBooking->booking_date = $todayWib;
-                    }
-                    if (in_array('booking_time', $bookingCols, true)) {
-                        $newBooking->booking_time = $nowWib->format('H:i');
-                    }
-                    if (in_array('complaint', $bookingCols, true)) {
-                        $newBooking->complaint = $combinedComplaint !== '' ? $combinedComplaint : 'Registrasi Walk-In via Kasir';
-                    }
-                    if (in_array('keluhan', $bookingCols, true)) {
-                        $newBooking->keluhan = $combinedComplaint !== '' ? $combinedComplaint : 'Registrasi Walk-In via Kasir';
-                    }
-                    if (in_array('notes', $bookingCols, true) && $combinedComplaint !== '') {
-                        $newBooking->notes = $combinedComplaint;
-                    }
-                    if (in_array('status', $bookingCols, true)) {
-                        $newBooking->status = 'confirmed';
-                    }
-                    if (in_array('subtotal_services', $bookingCols, true)) {
-                        $newBooking->subtotal_services = $initialPrice;
-                    }
-                    if (in_array('total_price', $bookingCols, true)) {
-                        $newBooking->total_price = $initialPrice;
-                    }
-
-                    $newBooking->save();
+                    $newBooking = Booking::create([
+                        'kuota_harian_id'   => $kuotaRow->id,
+                        'booking_code'      => $bookingCode,
+                        'queue_number'      => $queueNumber,
+                        'booking_source'    => 'Walk-in (Kasir)',
+                        'user_id'           => $customer->id,
+                        'kendaraan_id'      => $vehicle->id,
+                        'layanan_id'        => $selectedLayanan?->id,
+                        'booking_type'      => $bookingType,
+                        'booking_date'      => $todayWib,
+                        'booking_time'      => $nowWib->format('H:i'),
+                        'complaint'         => $combinedComplaint !== '' ? $combinedComplaint : 'Registrasi Walk-In via Kasir',
+                        'status'            => 'confirmed',
+                        'subtotal_services' => $initialPrice,
+                        'tax_rate'          => 11,
+                        'tax_amount'        => 0,
+                        'total_price'       => $initialPrice,
+                    ]);
 
                     if ($selectedLayanan && $hasItemTable) {
                         $layananTitle = $selectedLayanan->nama_layanan ?? $selectedLayanan->name ?? ('Paket ' . $bookingType);
@@ -470,7 +428,7 @@ class WalkInController extends Controller
             ->with('success', 'Tiket Walk-In ' . $booking->booking_code . ' (' . $plateFormatted . ' • ' . $brandUpper . ' ' . $modelName . ' — ' . $bookingType . ') berhasil didaftarkan ke antrean bengkel!');
     }
 
-    private function generateWalkInQueueNumber(string $date, string $bookingType, array $bookingCols): string
+    private function generateWalkInQueueNumber(string $date, string $bookingType): string
     {
         $prefix = match ($bookingType) {
             'Combo', 'Kombo' => 'CMB',
@@ -478,17 +436,22 @@ class WalkInController extends Controller
             default          => 'SRV',
         };
 
-        $dateCol = in_array('booking_date', $bookingCols, true) ? 'booking_date' : 'tanggal_booking';
-        $typeCol = in_array('booking_type', $bookingCols, true) ? 'booking_type' : 'jenis_booking';
-
         $types = in_array($bookingType, ['Combo', 'Kombo'], true) ? ['Combo', 'Kombo'] : [$bookingType];
 
-        $countToday = Booking::where($dateCol, $date)
-            ->whereIn($typeCol, $types)
+        $lastQueue = Booking::where('booking_date', $date)
+            ->whereIn('booking_type', $types)
+            ->whereNotNull('queue_number')
             ->lockForUpdate()
-            ->count();
+            ->pluck('queue_number')
+            ->map(function ($q) use ($prefix) {
+                if (preg_match('/^' . preg_quote($prefix, '/') . '-(\d+)$/', (string) $q, $m)) {
+                    return (int) $m[1];
+                }
+                return 0;
+            })
+            ->max() ?? 0;
 
-        return $prefix . '-' . str_pad((string) ($countToday + 1), 2, '0', STR_PAD_LEFT);
+        return $prefix . '-' . str_pad((string) ($lastQueue + 1), 2, '0', STR_PAD_LEFT);
     }
 
     private function buildPlateVariants(string $plateFormatted, string $plateCompact): array

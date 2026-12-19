@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Controllers\SuperAdmin\MonitoringController;
 use App\Models\Booking;
 use App\Models\Kendaraan;
+use App\Models\KuotaHarian;
 use App\Models\Layanan;
 use App\Services\DailyQuotaService;
 use Carbon\Carbon;
@@ -185,21 +186,28 @@ class BookingController extends Controller
         }, $rawSlots);
 
         $defaultActiveTime = old('booking_time');
-        if (!$defaultActiveTime) {
+        if (!is_string($defaultActiveTime) || !preg_match('/^\d{2}:\d{2}$/', $defaultActiveTime)) {
             $firstAvailable = collect($timeSlots)->firstWhere('is_passed', false);
             if ($firstAvailable) {
                 $defaultActiveTime = $firstAvailable['jam'];
             } elseif ($isSelectedToday && ($isForceOpen || $nowWibTime < $lastEntryTime)) {
-                $nextArrival = $nowWib->copy()->addMinutes(10)->format('H:i');
+                $nextArrival       = $nowWib->copy()->addMinutes(10)->format('H:i');
                 $defaultActiveTime = ($isForceOpen || $nextArrival <= $lastEntryTime) ? $nextArrival : $lastEntryTime;
             } else {
                 $defaultActiveTime = $timeSlots[0]['jam'] ?? $openTime;
             }
         }
 
-        $defaultFinishTime = Carbon::createFromFormat('H:i', $defaultActiveTime, self::TZ)
-            ->addMinutes($estimasiDurasi)
-            ->format('H:i');
+        try {
+            $defaultFinishTime = Carbon::createFromFormat('H:i', $defaultActiveTime, self::TZ)
+                ->addMinutes($estimasiDurasi)
+                ->format('H:i');
+        } catch (\Throwable $e) {
+            $defaultActiveTime = $openTime;
+            $defaultFinishTime = Carbon::createFromFormat('H:i', $openTime, self::TZ)
+                ->addMinutes($estimasiDurasi)
+                ->format('H:i');
+        }
 
         $selectedDateFormatted = $this->formatIndonesianDate($selectedDate);
 
@@ -323,7 +331,7 @@ class BookingController extends Controller
             $finalComplaint = !empty($spkParts) ? implode(' ', $spkParts) : null;
         }
 
-        $lock = Cache::lock('booking_store_' . $validated['booking_date'], 10);
+        $lock = Cache::lock('booking_quota_lock_' . $validated['booking_date'], 10);
 
         try {
             $booking = $lock->block(5, function () use ($customerId, $kendaraan, $layanan, $validated, $bookingType, $finalComplaint, $nowWib) {
@@ -338,51 +346,35 @@ class BookingController extends Controller
                         throw new \RuntimeException($availability['message']);
                     }
 
-                    $kuotaRow    = DB::table('kuota_harians')->where('tanggal', $validated['booking_date'])->first();
-                    $bookingCode = 'ABG-' . $nowWib->format('ymd') . '-' . strtoupper(Str::random(4));
+                    $kuotaRow = KuotaHarian::ensureRowForDate($validated['booking_date']);
+
+                    do {
+                        $bookingCode = 'ABG-' . $nowWib->format('ymd') . '-' . strtoupper(Str::random(4));
+                    } while (Booking::where('booking_code', $bookingCode)->exists());
+
                     $queueNumber = $this->generateQueueNumber($validated['booking_date'], $bookingType);
-                    $jamPilihan  = $validated['booking_time'];
+                    $price       = (int) ($layanan->harga ?? 0);
 
-                    $cols = $this->getTableColumns('bookings');
+                    $newBooking = Booking::create([
+                        'user_id'           => $customerId,
+                        'kendaraan_id'      => $kendaraan->id,
+                        'layanan_id'        => $layanan->id,
+                        'kuota_harian_id'   => $kuotaRow->id,
+                        'booking_code'      => $bookingCode,
+                        'queue_number'      => $queueNumber,
+                        'booking_type'      => $bookingType,
+                        'booking_source'    => 'Online (Customer)',
+                        'booking_date'      => $validated['booking_date'],
+                        'booking_time'      => $validated['booking_time'],
+                        'complaint'         => $finalComplaint,
+                        'status'            => 'pending',
+                        'subtotal_services' => $price,
+                        'tax_rate'          => 11,
+                        'tax_amount'        => 0,
+                        'total_price'       => $price,
+                    ]);
 
-                    $rawPayload = [
-                        'user_id'         => $customerId,
-                        'kendaraan_id'    => $kendaraan->id,
-                        'layanan_id'      => $layanan->id,
-                        'kuota_harian_id' => $kuotaRow?->id,
-                        'booking_code'    => $bookingCode,
-                        'kode_booking'    => $bookingCode,
-                        'booking_type'    => $bookingType,
-                        'jenis_booking'   => $bookingType,
-                        'jenis_layanan'   => $bookingType,
-                        'booking_date'    => $validated['booking_date'],
-                        'tanggal_booking' => $validated['booking_date'],
-                        'tanggal'         => $validated['booking_date'],
-                        'booking_time'    => $jamPilihan,
-                        'jam_booking'     => $jamPilihan,
-                        'time_slot'       => $jamPilihan,
-                        'queue_number'    => $queueNumber,
-                        'nomor_antrean'   => $queueNumber,
-                        'complaint'       => $finalComplaint,
-                        'notes'           => $finalComplaint,
-                        'keluhan'         => $finalComplaint,
-                        'catatan'         => $finalComplaint,
-                        'total_price'     => $layanan->harga ?? 0,
-                        'estimated_price' => $layanan->harga ?? 0,
-                        'total_harga'     => $layanan->harga ?? 0,
-                        'source'          => 'online',
-                        'sumber'          => 'online',
-                        'status'          => 'pending',
-                    ];
-
-                    $filteredPayload = array_intersect_key($rawPayload, array_flip($cols));
-                    $filteredPayload = array_filter($filteredPayload, fn ($val) => $val !== null);
-
-                    $newBooking = new Booking();
-                    $newBooking->forceFill($filteredPayload);
-                    $newBooking->save();
-
-                    DailyQuotaService::recordUsage($validated['booking_date'], $bookingType);
+                    DailyQuotaService::recalculateDate($validated['booking_date']);
 
                     return $newBooking;
                 });
@@ -399,7 +391,7 @@ class BookingController extends Controller
             optional($lock)->release();
         }
 
-        $kode = $booking->booking_code ?? $booking->kode_booking;
+        $kode = $booking->booking_code;
 
         if ($isWashOnly) {
             return redirect()
@@ -416,14 +408,16 @@ class BookingController extends Controller
     {
         $this->runExpireOverdueThrottled();
 
-        $cols       = $this->getTableColumns('bookings');
-        $codeCol    = in_array('booking_code', $cols, true) ? 'booking_code' : 'kode_booking';
         $customerId = $this->currentCustomerId();
 
         $booking = Booking::with(['vehicle.tipeKendaraan', 'layanan', 'user'])
             ->where('user_id', $customerId)
-            ->where($codeCol, $kode)
+            ->where('booking_code', $kode)
             ->firstOrFail();
+
+        if ($booking->isWashOnly()) {
+            return redirect()->route('customer.booking.tiket_cuci', $kode);
+        }
 
         $booking->setRelation('kendaraan', $booking->vehicle);
 
@@ -434,25 +428,20 @@ class BookingController extends Controller
     {
         $this->runExpireOverdueThrottled();
 
-        $cols       = $this->getTableColumns('bookings');
-        $codeCol    = in_array('booking_code', $cols, true) ? 'booking_code' : 'kode_booking';
         $customerId = $this->currentCustomerId();
 
         $booking = Booking::with(['vehicle.tipeKendaraan', 'layanan', 'user'])
             ->where('user_id', $customerId)
-            ->where($codeCol, $kode)
+            ->where('booking_code', $kode)
             ->firstOrFail();
+
+        if (!$booking->isWashOnly()) {
+            return redirect()->route('customer.booking.sukses', $kode);
+        }
 
         $booking->setRelation('kendaraan', $booking->vehicle);
 
         return view('customer.booking.tiket-cuci', compact('booking'));
-    }
-
-    private function getTableColumns(string $table): array
-    {
-        return Cache::rememberForever("schema_cols_v2_{$table}", function () use ($table) {
-            return Schema::hasTable($table) ? Schema::getColumnListing($table) : [];
-        });
     }
 
     private function getQuotaCached(string $dateStr): array
@@ -465,14 +454,17 @@ class BookingController extends Controller
 
     private function findNearestOpenDate(string $startDateStr): string
     {
-        $cursor = Carbon::parse($startDateStr, self::TZ);
-        for ($i = 0; $i < 30; $i++) {
-            $q = $this->getQuotaCached($cursor->toDateString());
-            if ($q['is_open']) {
-                return $cursor->toDateString();
+        $cursor   = Carbon::parse($startDateStr, self::TZ);
+        $endStr   = $cursor->copy()->addDays(29)->toDateString();
+        $prefetched = DailyQuotaService::getQuotasForDateRange($startDateStr, $endStr);
+        self::$quotaCache = array_merge(self::$quotaCache, $prefetched);
+
+        foreach ($prefetched as $dateStr => $q) {
+            if (!empty($q['is_open'])) {
+                return $dateStr;
             }
-            $cursor->addDay();
         }
+
         return $startDateStr;
     }
 
@@ -496,7 +488,7 @@ class BookingController extends Controller
             return [
                 'maksimal'     => 0,
                 'terpakai'     => $q['terpakai_cuci'],
-                'sisa'         => 9999,
+                'sisa'         => KuotaHarian::UNLIMITED_CUCI,
                 'is_open'      => $q['is_open'],
                 'catatan'      => $q['catatan'],
                 'is_unlimited' => true,
@@ -533,10 +525,16 @@ class BookingController extends Controller
             $monthStart = $minMonth->copy();
         }
 
-        $monthEnd   = $monthStart->copy()->endOfMonth();
-        $today      = $nowWib->copy()->startOfDay();
+        $monthEnd = $monthStart->copy()->endOfMonth();
+        $today    = $nowWib->copy()->startOfDay();
         $isWashOnly = ($bookingType === 'Cuci');
         $isCombo    = ($bookingType === 'Combo');
+
+        $rangeQuotas = DailyQuotaService::getQuotasForDateRange(
+            $monthStart->toDateString(),
+            $monthEnd->toDateString()
+        );
+        self::$quotaCache = array_merge(self::$quotaCache, $rangeQuotas);
 
         $monthNames = [
             1 => 'JANUARI', 2 => 'FEBRUARI', 3 => 'MARET', 4 => 'APRIL',
@@ -555,12 +553,12 @@ class BookingController extends Controller
             $isPast   = $cursor->lt($today);
             $isToday  = $cursor->isSameDay($today);
 
-            $dayQuota = $this->getQuotaCached($dateStr);
+            $dayQuota = $rangeQuotas[$dateStr];
             $isOpen   = (bool) $dayQuota['is_open'];
 
             $maksimal = $isCombo ? $dayQuota['kuota_kombo'] : ($isWashOnly ? 0 : $dayQuota['kuota_servis']);
             $terpakai = $isCombo ? $dayQuota['terpakai_kombo'] : ($isWashOnly ? $dayQuota['terpakai_cuci'] : $dayQuota['terpakai_servis']);
-            $sisa     = $isCombo ? $dayQuota['sisa_kombo'] : ($isWashOnly ? 9999 : $dayQuota['sisa_servis']);
+            $sisa     = $isCombo ? $dayQuota['sisa_kombo'] : ($isWashOnly ? KuotaHarian::UNLIMITED_CUCI : $dayQuota['sisa_servis']);
 
             $status = 'available';
             if ($isPast) {
@@ -625,40 +623,46 @@ class BookingController extends Controller
 
     private function getRealServicesForVehicle(Kendaraan $kendaraan)
     {
-        $cols  = $this->getTableColumns('layanans');
-        $query = Layanan::with('tipeKendaraan');
+        $roda = (int) $kendaraan->jumlah_roda;
 
-        if (in_array('is_active', $cols, true)) {
+        $query = Layanan::with('tipeKendaraan');
+        if (Cache::rememberForever('schema_layanans_has_is_active_v1', fn () => Schema::hasColumn('layanans', 'is_active'))) {
             $query->where('is_active', true);
         }
 
-        $allServices = $query->get();
-        $roda        = (int) $kendaraan->jumlah_roda;
+        $query->where(function ($q) use ($kendaraan, $roda) {
+            $q->whereHas('tipeKendaraan', fn ($sub) => $sub->where('jumlah_roda', $roda));
 
-        return $allServices->filter(function ($layanan) use ($kendaraan, $roda) {
-            if ($layanan->tipeKendaraan) {
-                return (int) $layanan->tipeKendaraan->jumlah_roda === $roda;
+            if (!empty($kendaraan->tipe_kendaraan_id)) {
+                $q->orWhere('tipe_kendaraan_id', (int) $kendaraan->tipe_kendaraan_id);
             }
-
-            if (!empty($layanan->tipe_kendaraan_id)) {
-                return (int) $layanan->tipe_kendaraan_id === (int) $kendaraan->tipe_kendaraan_id;
-            }
-
-            $kategori = strtolower($layanan->kategori ?? '');
-            $nama     = strtolower($layanan->nama_layanan ?? '');
 
             if ($roda === 2) {
-                return $kategori === 'cuci' || str_contains($nama, 'cuci');
+                $q->orWhere(function ($sub) {
+                    $sub->whereNull('tipe_kendaraan_id')
+                        ->where(function ($w) {
+                            $w->whereRaw('LOWER(kategori) = ?', ['cuci'])
+                                ->orWhereRaw('LOWER(nama_layanan) LIKE ?', ['%cuci%']);
+                        });
+                });
+            } else {
+                $q->orWhere(function ($sub) {
+                    $sub->whereNull('tipe_kendaraan_id')
+                        ->whereRaw('LOWER(nama_layanan) NOT LIKE ?', ['%motor%']);
+                });
             }
+        });
 
-            return !str_contains($nama, 'motor');
-        })->values();
+        return $query->get();
     }
 
     private function resolveBookingType(Layanan $layanan): string
     {
         if (!empty($layanan->kategori)) {
             $kat = ucfirst(strtolower($layanan->kategori));
+            if ($kat === 'Kombo') {
+                return 'Combo';
+            }
             if (in_array($kat, ['Servis', 'Cuci', 'Combo'], true)) {
                 return $kat;
             }
@@ -673,63 +677,40 @@ class BookingController extends Controller
         return 'Servis';
     }
 
-    private function getBookingDateColumn(): string
-    {
-        $cols = $this->getTableColumns('bookings');
-        return in_array('booking_date', $cols, true) ? 'booking_date' : 'tanggal_booking';
-    }
-
-    private function getBookingTypeColumn(): string
-    {
-        $cols = $this->getTableColumns('bookings');
-        return in_array('booking_type', $cols, true) ? 'booking_type' : 'jenis_booking';
-    }
-
     private function generateQueueNumber(string $date, string $bookingType): string
     {
         $prefix = match ($bookingType) {
-            'Combo' => 'CMB',
-            'Cuci'  => 'WSH',
-            default => 'SRV',
+            'Combo', 'Kombo' => 'CMB',
+            'Cuci'           => 'WSH',
+            default          => 'SRV',
         };
 
-        $dateCol = $this->getBookingDateColumn();
-        $typeCol = $this->getBookingTypeColumn();
+        $types = in_array($bookingType, ['Combo', 'Kombo'], true) ? ['Combo', 'Kombo'] : [$bookingType];
 
-        $query = Booking::where($typeCol, $bookingType)->lockForUpdate();
-        if ($dateCol === 'created_at') {
-            $query->whereDate($dateCol, $date);
-        } else {
-            $query->where($dateCol, $date);
-        }
+        $lastQueue = Booking::where('booking_date', $date)
+            ->whereIn('booking_type', $types)
+            ->whereNotNull('queue_number')
+            ->lockForUpdate()
+            ->pluck('queue_number')
+            ->map(function ($q) use ($prefix) {
+                if (preg_match('/^' . preg_quote($prefix, '/') . '-(\d+)$/', (string) $q, $m)) {
+                    return (int) $m[1];
+                }
+                return 0;
+            })
+            ->max() ?? 0;
 
-        $countToday = $query->count();
-
-        return $prefix . '-' . str_pad($countToday + 1, 2, '0', STR_PAD_LEFT);
+        return $prefix . '-' . str_pad((string) ($lastQueue + 1), 2, '0', STR_PAD_LEFT);
     }
 
     private function getBookedSlotsCount(string $date): array
     {
-        $cols    = $this->getTableColumns('bookings');
-        $dateCol = $this->getBookingDateColumn();
-        $timeCol = in_array('booking_time', $cols, true)
-            ? 'booking_time'
-            : (in_array('jam_booking', $cols, true) ? 'jam_booking' : (in_array('time_slot', $cols, true) ? 'time_slot' : null));
-
-        if (!$timeCol) {
-            return [];
-        }
-
-        $query = Booking::whereNotIn('status', ['cancelled', 'batal', 'dibatalkan', 'rejected', 'expired', 'hangus']);
-        if ($dateCol === 'created_at') {
-            $query->whereDate($dateCol, $date);
-        } else {
-            $query->where($dateCol, $date);
-        }
-
-        return $query->select($timeCol, DB::raw('count(*) as total'))
-            ->groupBy($timeCol)
-            ->pluck('total', $timeCol)
+        return Booking::where('booking_date', $date)
+            ->whereNotNull('booking_time')
+            ->whereNotIn('status', ['cancelled', 'batal', 'dibatalkan', 'rejected', 'expired', 'hangus'])
+            ->select('booking_time', DB::raw('count(*) as total'))
+            ->groupBy('booking_time')
+            ->pluck('total', 'booking_time')
             ->toArray();
     }
 }

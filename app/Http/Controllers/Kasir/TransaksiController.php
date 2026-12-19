@@ -266,7 +266,11 @@ class TransaksiController extends Controller
 
     public function addService(Request $request)
     {
-        $booking = Booking::findOrFail((int) $request->input('booking_id'));
+        $validated = $request->validate([
+            'booking_id' => 'required|integer|exists:bookings,id',
+        ]);
+
+        $booking = Booking::findOrFail((int) $validated['booking_id']);
         $request->merge([
             'item_name'    => $request->input('item_name') ?? $request->input('service_name') ?? 'Tambahan Layanan',
             'item_type'    => $request->input('item_type', 'repair'),
@@ -288,11 +292,13 @@ class TransaksiController extends Controller
         $item = BookingItem::findOrFail($itemId);
         $raw  = strtolower(trim((string) ($request->input('decision') ?? $request->input('action') ?? '')));
 
-        if (in_array($raw, ['approve', 'approved'], true)) {
-            $request->merge(['decision' => 'approved']);
-        } elseif (in_array($raw, ['reject', 'rejected'], true)) {
-            $request->merge(['decision' => 'rejected']);
-        }
+        $normalized = match ($raw) {
+            'approve', 'approved' => 'approved',
+            'reject', 'rejected'  => 'rejected',
+            default               => $raw,
+        };
+
+        $request->merge(['decision' => $normalized]);
 
         return $this->decideItemManual($request, $item);
     }
@@ -347,15 +353,15 @@ class TransaksiController extends Controller
         $this->posService->hydrateBookingAliases($booking);
 
         $rawSessionPay = session('receipt_payment', []);
-        $sessionPay    = (($rawSessionPay['booking_code'] ?? $booking->booking_code) === $booking->booking_code)
+        $sessionPay    = (is_array($rawSessionPay) && isset($rawSessionPay['booking_code']) && $rawSessionPay['booking_code'] === $booking->booking_code)
             ? $rawSessionPay
             : [];
         $transaksi     = $booking->transaksi;
 
-        $paymentMethod  = $sessionPay['payment_method'] ?? ($transaksi->payment_method ?? 'cash');
-        $totalAmount    = (int) ($booking->total_price ?: ($transaksi->total_amount ?? $transaksi->total_price ?? 0));
-        $amountReceived = (int) ($sessionPay['amount_received'] ?? ($transaksi->amount_received ?? $totalAmount));
-        $changeAmount   = (int) ($sessionPay['change_amount'] ?? ($transaksi->change_amount ?? max(0, $amountReceived - $totalAmount)));
+        $paymentMethod  = $sessionPay['payment_method'] ?? ($transaksi?->payment_method ?? 'cash');
+        $totalAmount    = (int) ($booking->total_price ?: ($transaksi?->effective_total ?? 0));
+        $amountReceived = (int) ($sessionPay['amount_received'] ?? ($transaksi?->amount_received ?? $totalAmount));
+        $changeAmount   = (int) ($sessionPay['change_amount'] ?? ($transaksi?->change_amount ?? max(0, $amountReceived - $totalAmount)));
 
         return view('kasir.transaksi.struk', compact(
             'booking',

@@ -86,7 +86,7 @@ class WorkshopTelemetryService
 
             $excludedStatuses = ['cancelled', 'batal', 'dibatalkan', 'expired', 'hangus', 'rejected'];
 
-            $records = Booking::select(['id', 'booking_type', 'booking_date', 'status', 'total_price', 'created_at'])
+            $records = Booking::select(['id', 'booking_type', 'booking_date', 'booking_time', 'status', 'total_price', 'created_at'])
                 ->with([
                     'transaksi:id,booking_id,payment_status,subtotal,total_amount,paid_at',
                 ])
@@ -149,27 +149,23 @@ class WorkshopTelemetryService
                     continue;
                 }
 
-                $rawDate = $booking->booking_date ?: $booking->created_at;
-                if (!$rawDate) {
-                    continue;
-                }
+                $dateKey = $booking->booking_date
+                    ? Carbon::parse($booking->booking_date)->toDateString()
+                    : ($booking->created_at ? Carbon::parse($booking->created_at)->timezone($tz)->toDateString() : null);
 
-                $dateKey = Carbon::parse($rawDate)->timezone($tz)->toDateString();
-                if (!isset($dailyMap[$dateKey])) {
+                if (!$dateKey || !isset($dailyMap[$dateKey])) {
                     continue;
                 }
 
                 $serviceKey = self::normalizeServiceType((string) ($booking->booking_type ?? ''));
-                $txPaid     = $booking->transaksi && (
-                    strtolower((string) ($booking->transaksi->effective_payment_status ?? $booking->transaksi->payment_status ?? '')) === 'paid'
-                );
-                $isPaid     = in_array($status, ['completed', 'paid', 'finished'], true) || $txPaid;
+                $txPaid     = $booking->transaksi && $booking->transaksi->effective_payment_status === 'paid';
+                $isPaid     = $txPaid;
                 $amount     = self::resolveBookingAmount($booking);
 
                 $dailyMap[$dateKey][$serviceKey . '_booked']++;
                 $dailyMap[$dateKey]['total_booked']++;
 
-                $hour = $booking->created_at ? (int) Carbon::parse($booking->created_at)->timezone($tz)->format('H') : 10;
+                $hour = self::resolveSessionHour($booking, $tz);
                 if ($hour < 10) {
                     $dailyMap[$dateKey]['sessions']['08-10']++;
                 } elseif ($hour < 12) {
@@ -242,5 +238,17 @@ class WorkshopTelemetryService
         }
 
         return 0;
+    }
+
+    private static function resolveSessionHour(Booking $booking, string $tz): int
+    {
+        $rawTime = trim((string) ($booking->booking_time ?? ''));
+        if ($rawTime !== '' && preg_match('/^(\d{1,2}):\d{2}/', $rawTime, $m)) {
+            return (int) $m[1];
+        }
+
+        return $booking->created_at
+            ? (int) Carbon::parse($booking->created_at)->timezone($tz)->format('H')
+            : 10;
     }
 }

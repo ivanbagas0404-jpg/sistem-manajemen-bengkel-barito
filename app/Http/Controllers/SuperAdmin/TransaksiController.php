@@ -139,16 +139,7 @@ class TransaksiController extends Controller
             'date_to',
         ]);
 
-        $query = Transaksi::with([
-                'booking:id,booking_code,user_id,kendaraan_id,total_price',
-                'booking.vehicle:id,plate_number,vehicle_name',
-                'booking.user:id,name',
-                'verifier:id,name',
-            ])
-            ->filter($filters)
-            ->orderByDesc('created_at');
-
-        $totalRows = (clone $query)->count();
+        $totalRows = Transaksi::filter($filters)->count();
         $actorId   = Auth::guard('superadmin')->id() ?? Auth::id();
 
         AuditLog::record(
@@ -162,9 +153,19 @@ class TransaksiController extends Controller
             $actorId
         );
 
+        $exportQuery = Transaksi::with([
+                'booking:id,booking_code,user_id,kendaraan_id,total_price',
+                'booking.vehicle:id,plate_number,vehicle_name',
+                'booking.user:id,name',
+                'verifier:id,name',
+            ])
+            ->filter($filters)
+            ->orderByDesc('created_at')
+            ->orderByDesc('id');
+
         $filename = 'ledger-transaksi-autobarito-' . now(TransaksiCommandService::TZ)->format('Y-m-d-His') . '.csv';
 
-        return response()->streamDownload(function () use ($query) {
+        return response()->streamDownload(function () use ($exportQuery) {
             $out = fopen('php://output', 'w');
             fwrite($out, "\xEF\xBB\xBF");
             fputcsv($out, [
@@ -185,27 +186,42 @@ class TransaksiController extends Controller
                 'Diverifikasi Oleh',
             ]);
 
-            foreach ($query->cursor() as $trx) {
-                fputcsv($out, [
-                    $trx->invoice_number ?? '-',
-                    $trx->booking->booking_code ?? '-',
-                    optional($trx->created_at)->timezone(TransaksiCommandService::TZ)->format('Y-m-d H:i:s'),
-                    $trx->booking->user->name ?? 'Pelanggan',
-                    $trx->booking->vehicle->plate_number ?? '-',
-                    $trx->booking->vehicle->vehicle_name ?? '-',
-                    strtoupper((string) ($trx->payment_method ?? 'cash')),
-                    strtoupper($trx->effective_payment_status),
-                    (int) $trx->subtotal,
-                    (int) $trx->tax_amount,
-                    $trx->effective_total,
-                    (int) $trx->amount_received,
-                    (int) $trx->change_amount,
-                    ($trx->is_locked ?? true) ? 'LOCKED' : 'UNLOCKED',
-                    $trx->verifier->name ?? '-',
-                ]);
-            }
+            $exportQuery->chunk(200, function ($rows) use ($out) {
+                foreach ($rows as $trx) {
+                    $lockLabel = $trx->is_locked === null
+                        ? ($trx->effective_payment_status === 'paid' ? 'LOCKED' : 'OPEN')
+                        : ($trx->is_locked ? 'LOCKED' : 'UNLOCKED');
+
+                    fputcsv($out, [
+                        $this->sanitizeCsvCell($trx->invoice_number ?? '-'),
+                        $this->sanitizeCsvCell($trx->booking?->booking_code ?? '-'),
+                        optional($trx->created_at)->timezone(TransaksiCommandService::TZ)->format('Y-m-d H:i:s') ?? '-',
+                        $this->sanitizeCsvCell($trx->booking?->user?->name ?? 'Pelanggan'),
+                        $this->sanitizeCsvCell($trx->booking?->vehicle?->plate_number ?? '-'),
+                        $this->sanitizeCsvCell($trx->booking?->vehicle?->vehicle_name ?? '-'),
+                        strtoupper((string) ($trx->payment_method ?? 'cash')),
+                        strtoupper($trx->effective_payment_status),
+                        (int) $trx->subtotal,
+                        (int) $trx->tax_amount,
+                        $trx->effective_total,
+                        (int) $trx->amount_received,
+                        (int) $trx->change_amount,
+                        $lockLabel,
+                        $this->sanitizeCsvCell($trx->verifier?->name ?? '-'),
+                    ]);
+                }
+            });
 
             fclose($out);
         }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
+    }
+
+    private function sanitizeCsvCell(mixed $value): string
+    {
+        $str = (string) $value;
+        if ($str !== '' && preg_match('/^[=+\-@\t\r]/', $str)) {
+            return "'" . $str;
+        }
+        return $str;
     }
 }

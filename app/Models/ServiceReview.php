@@ -24,7 +24,6 @@ class ServiceReview extends Model
         'rating_speed',
         'rating_service',
         'tags',
-        'service_tags',
         'comment',
         'kasir_reply',
         'replied_by',

@@ -12,12 +12,13 @@ class KasirCheckinService
 {
     public function prepareCheckinConsole(?Collection $semuaAntrean, ?Booking $dataAktif, ?string $searchedCode): array
     {
+        $expiredUpdated = 0;
         if (Cache::add('bookings_expire_overdue_lock', 1, 60)) {
-            Booking::expireOverdueBookings();
+            $expiredUpdated = Booking::expireOverdueBookings();
         }
 
         $workshopHours = MonitoringController::getWorkshopHours();
-        $closeTimeStr  = (string) ($workshopHours['jam_tutup'] ?? Booking::WORKSHOP_CLOSE_TIME);
+        $closeTimeStr  = substr((string) ($workshopHours['jam_tutup'] ?? Booking::WORKSHOP_CLOSE_TIME), 0, 5);
 
         $antreanList = ($semuaAntrean ?? collect())
             ->filter(function ($row) {
@@ -32,18 +33,21 @@ class KasirCheckinService
 
         $expiredSearchedTicket = null;
         if ($dataAktif) {
-            $freshStatus = strtolower((string) (Booking::where('id', $dataAktif->id)->value('status') ?? $dataAktif->status));
+            $freshStatus = $expiredUpdated > 0
+                ? strtolower((string) (Booking::where('id', $dataAktif->id)->value('status') ?? $dataAktif->status))
+                : strtolower((string) $dataAktif->status);
+
             if (in_array($freshStatus, ['expired', 'hangus'], true)) {
-                $dataAktif->status = $freshStatus;
+                $dataAktif->status     = $freshStatus;
                 $expiredSearchedTicket = $dataAktif;
-                $dataAktif = null;
+                $dataAktif             = null;
             } else {
                 $this->attachCheckinScheduleMeta($dataAktif, $closeTimeStr);
             }
         }
 
         $searchedTicketRecord = $expiredSearchedTicket;
-        $cleanSearch          = trim((string) $searchedCode);
+        $cleanSearch          = strtoupper(trim((string) $searchedCode));
 
         if (!$searchedTicketRecord && $cleanSearch !== '' && !$dataAktif) {
             $searchedTicketRecord = Booking::with(['vehicle', 'user'])
@@ -55,8 +59,7 @@ class KasirCheckinService
             }
         }
 
-        $activeTypeRaw = $dataAktif ? strtolower((string) ($dataAktif->booking_type ?? '')) : '';
-        $isActiveWash  = str_contains($activeTypeRaw, 'cuci') && !str_contains($activeTypeRaw, 'combo');
+        $isActiveWash = $dataAktif ? $dataAktif->isWashOnly() : false;
 
         return [
             'antreanList'          => $antreanList,
@@ -70,12 +73,7 @@ class KasirCheckinService
     public function attachCheckinScheduleMeta(Booking $booking, ?string $closeTimeOverride = null): void
     {
         $booking->setRelation('kendaraan', $booking->vehicle);
-
-        $typeLow = strtolower((string) ($booking->booking_type ?? ''));
-        $booking->setAttribute(
-            'is_wash_fast_track',
-            str_contains($typeLow, 'cuci') && !str_contains($typeLow, 'combo')
-        );
+        $booking->setAttribute('is_wash_fast_track', $booking->isWashOnly());
 
         $tglObj = $booking->booking_date
             ? Carbon::parse(Carbon::parse($booking->booking_date)->format('Y-m-d'), 'Asia/Jakarta')
@@ -91,10 +89,19 @@ class KasirCheckinService
             $jadwalMulai = $tglObj->copy()->setTime(8, 30);
         }
 
-        $closeTime = $closeTimeOverride ?: (string) (MonitoringController::getWorkshopHours()['jam_tutup'] ?? Booking::WORKSHOP_CLOSE_TIME);
+        $closeTime = substr(
+            $closeTimeOverride ?: (string) (MonitoringController::getWorkshopHours()['jam_tutup'] ?? Booking::WORKSHOP_CLOSE_TIME),
+            0,
+            5
+        );
+
+        try {
+            $close = Carbon::createFromFormat('Y-m-d H:i', $tglObj->toDateString() . ' ' . $closeTime, 'Asia/Jakarta');
+        } catch (\Throwable $e) {
+            $close = $tglObj->copy()->setTime(17, 0);
+        }
 
         $grace        = $jadwalMulai->copy()->addMinutes(Booking::LATE_GRACE_MINUTES);
-        $close        = Carbon::createFromFormat('Y-m-d H:i', $tglObj->toDateString() . ' ' . $closeTime, 'Asia/Jakarta');
         $batasCheckIn = $grace->lt($close) ? $grace : $close;
 
         $booking->setAttribute('jadwal_mulai_wib', $jadwalMulai);

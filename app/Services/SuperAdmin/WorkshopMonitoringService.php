@@ -4,11 +4,10 @@ namespace App\Services\SuperAdmin;
 
 use App\Models\Booking;
 use App\Models\SosReport;
-use App\Services\DailyQuotaService;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 
 class WorkshopMonitoringService
@@ -49,8 +48,8 @@ class WorkshopMonitoringService
     public static function getLastEntryTime(?array $cfg = null): string
     {
         $cfg       = $cfg ?? self::getWorkshopHours();
-        $jamBuka   = (string) ($cfg['jam_buka'] ?? '08:00');
-        $jamTutup  = (string) ($cfg['jam_tutup'] ?? '17:00');
+        $jamBuka   = self::sanitizeTimeString((string) ($cfg['jam_buka'] ?? '08:00'), '08:00');
+        $jamTutup  = self::sanitizeTimeString((string) ($cfg['jam_tutup'] ?? '17:00'), '17:00');
         $bufferMin = max(0, (int) ($cfg['buffer_tutup_menit'] ?? 30));
 
         try {
@@ -74,41 +73,52 @@ class WorkshopMonitoringService
         ?int $estimasiDurasiMenit = null
     ): array {
         $cfg            = $cfg ?? self::getWorkshopHours();
-        $jamBuka        = (string) ($cfg['jam_buka'] ?? '08:00');
-        $jamTutup       = (string) ($cfg['jam_tutup'] ?? '17:00');
+        $jamBuka        = self::sanitizeTimeString((string) ($cfg['jam_buka'] ?? '08:00'), '08:00');
+        $jamTutup       = self::sanitizeTimeString((string) ($cfg['jam_tutup'] ?? '17:00'), '17:00');
         $intervalMenit  = max(30, (int) ($cfg['interval_menit'] ?? 90));
-        $lastEntryStr   = self::getLastEntryTime($cfg);
+        $bufferMin      = max(0, (int) ($cfg['buffer_tutup_menit'] ?? 30));
         $istirahatAktif = (bool) ($cfg['istirahat_aktif'] ?? false);
-        $istirahatMulai = (string) ($cfg['istirahat_mulai'] ?? '12:00');
-        $istirahatAkhir = (string) ($cfg['istirahat_selesai'] ?? '13:00');
+        $istirahatMulai = self::sanitizeTimeString((string) ($cfg['istirahat_mulai'] ?? '12:00'), '12:00');
+        $istirahatAkhir = self::sanitizeTimeString((string) ($cfg['istirahat_selesai'] ?? '13:00'), '13:00');
         $durasi         = $estimasiDurasiMenit ?? ($isWashOnly ? 30 : 90);
         $slotCapacity   = $isWashOnly ? 4 : 3;
 
         try {
-            $cursor      = Carbon::createFromFormat('H:i', $jamBuka, self::TZ);
+            $openCarbon  = Carbon::createFromFormat('H:i', $jamBuka, self::TZ);
             $closeCarbon = Carbon::createFromFormat('H:i', $jamTutup, self::TZ);
-            $cutoff      = Carbon::createFromFormat('H:i', $lastEntryStr, self::TZ);
 
-            if ($closeCarbon->lte($cursor)) {
+            if ($closeCarbon->lte($openCarbon)) {
                 $closeCarbon->addDay();
             }
-            if ($cutoff->lt($cursor)) {
-                $cutoff = $closeCarbon->copy();
+
+            $cutoff = $closeCarbon->copy()->subMinutes($bufferMin);
+            if ($cutoff->lt($openCarbon)) {
+                $cutoff = $openCarbon->copy();
             }
 
-            $breakStart = $istirahatAktif ? Carbon::createFromFormat('H:i', $istirahatMulai, self::TZ) : null;
-            $breakEnd   = $istirahatAktif ? Carbon::createFromFormat('H:i', $istirahatAkhir, self::TZ) : null;
+            $breakStart = null;
+            $breakEnd   = null;
+            if ($istirahatAktif) {
+                $breakStart = Carbon::createFromFormat('H:i', $istirahatMulai, self::TZ);
+                $breakEnd   = Carbon::createFromFormat('H:i', $istirahatAkhir, self::TZ);
+                if ($closeCarbon->day > $openCarbon->day && $breakStart->lt($openCarbon)) {
+                    $breakStart->addDay();
+                    $breakEnd->addDay();
+                }
+                if ($breakEnd->lte($breakStart)) {
+                    $breakEnd->addDay();
+                }
+            }
 
-            $slots = [];
-            $index = 1;
+            $cursor = $openCarbon->copy();
+            $slots  = [];
+            $index  = 1;
 
             while ($cursor->lte($cutoff) && $index <= 24) {
-                if ($istirahatAktif && $breakStart && $breakEnd && $breakEnd->gt($breakStart)) {
-                    if ($cursor->gte($breakStart) && $cursor->lt($breakEnd)) {
-                        $cursor = $breakEnd->copy();
-                        if ($cursor->gt($cutoff)) {
-                            break;
-                        }
+                if ($breakStart && $breakEnd && $cursor->gte($breakStart) && $cursor->lt($breakEnd)) {
+                    $cursor = $breakEnd->copy();
+                    if ($cursor->gt($cutoff)) {
+                        break;
                     }
                 }
 
@@ -154,23 +164,22 @@ class WorkshopMonitoringService
         $curTime = $nowWib->format('H:i');
         $dayIso  = $nowWib->dayOfWeekIso;
 
-        $jamBuka       = (string) ($cfg['jam_buka'] ?? '08:00');
-        $jamTutup      = (string) ($cfg['jam_tutup'] ?? '17:00');
+        $jamBuka       = self::sanitizeTimeString((string) ($cfg['jam_buka'] ?? '08:00'), '08:00');
+        $jamTutup      = self::sanitizeTimeString((string) ($cfg['jam_tutup'] ?? '17:00'), '17:00');
         $lastEntryTime = self::getLastEntryTime($cfg);
         $mode          = (string) ($cfg['mode_operasi'] ?? 'auto');
         $hariBuka      = array_map('intval', (array) ($cfg['hari_buka'] ?? [1, 2, 3, 4, 5, 6, 7]));
 
-        $isDayActive = in_array($dayIso, $hariBuka, true);
+        $overrideIsOpen = DB::table('kuota_harians')
+            ->where('tanggal', $nowWib->toDateString())
+            ->value('is_open');
 
-        $isQuotaHolidayClosed = false;
-        if ($mode === 'auto' && class_exists(DailyQuotaService::class)) {
-            try {
-                $todayQuota = DailyQuotaService::getQuotaForDate($nowWib->toDateString());
-                if (isset($todayQuota['is_open']) && !(bool) $todayQuota['is_open']) {
-                    $isQuotaHolidayClosed = true;
-                }
-            } catch (\Throwable $e) {
-            }
+        if ($overrideIsOpen !== null) {
+            $isDayActive          = (bool) $overrideIsOpen;
+            $isQuotaHolidayClosed = !$isDayActive;
+        } else {
+            $isDayActive          = in_array($dayIso, $hariBuka, true);
+            $isQuotaHolidayClosed = false;
         }
 
         if ($jamBuka <= $jamTutup) {
@@ -181,8 +190,8 @@ class WorkshopMonitoringService
 
         $isBreakNow = false;
         if (!empty($cfg['istirahat_aktif']) && !empty($cfg['istirahat_mulai']) && !empty($cfg['istirahat_selesai'])) {
-            $bStart = (string) $cfg['istirahat_mulai'];
-            $bEnd   = (string) $cfg['istirahat_selesai'];
+            $bStart = self::sanitizeTimeString((string) $cfg['istirahat_mulai'], '12:00');
+            $bEnd   = self::sanitizeTimeString((string) $cfg['istirahat_selesai'], '13:00');
             if ($bStart < $bEnd && $curTime >= $bStart && $curTime < $bEnd) {
                 $isBreakNow = true;
             }
@@ -191,7 +200,9 @@ class WorkshopMonitoringService
         if ($mode === 'force_open') {
             $isOpen    = true;
             $modeLabel = 'OVERTIME OVERRIDE';
-            $infoText  = "Dibuka manual oleh Super Admin • Jadwal reguler {$jamBuka} – {$jamTutup} WIB";
+            $infoText  = $isQuotaHolidayClosed
+                ? "Mode FORCE OPEN aktif • Perhatian: tanggal hari ini masih berstatus LIBUR di Menu 03 sehingga booking online tetap tertahan sampai dibuka di Menu 03."
+                : "Dibuka manual oleh Super Admin • Jadwal reguler {$jamBuka} – {$jamTutup} WIB";
         } elseif ($mode === 'force_closed') {
             $isOpen    = false;
             $modeLabel = 'EMERGENCY LOCK';
@@ -274,14 +285,10 @@ class WorkshopMonitoringService
 
     public function fetchPendingSos(): Collection
     {
-        $hasSos = Cache::rememberForever('schema_has_sos_reports_v1', fn () => Schema::hasTable('sos_reports'));
-        if (!$hasSos) {
-            return collect();
-        }
-
         return SosReport::with('user:id,name')
-            ->whereIn('status_resolusi', ['Menunggu', 'menunggu', 'pending', 'open', 'baru', 'PENDING', 'OPEN', 'BARU'])
+            ->whereIn('status_resolusi', ['Menunggu', 'pending', 'open', 'baru'])
             ->orderByDesc('id')
+            ->limit(50)
             ->get()
             ->map(function (SosReport $sos) {
                 $sos->pelapor_name = $sos->user->name ?? 'Kasir Operasional';
@@ -293,29 +300,36 @@ class WorkshopMonitoringService
     {
         $slots = [];
         for ($i = 0; $i < $totalSlots; $i++) {
-            /** @var Booking|null $item */
             $item      = $collection->get($i);
             $statusRaw = strtolower((string) ($item->status ?? ''));
-            $group     = in_array($statusRaw, ['waiting_approval', 'hold', 'konfirmasi'], true) ? 'waiting_approval' : 'in_progress';
-            $roda      = (int) ($item->vehicle->jumlah_roda ?? 4);
+            $group     = match (true) {
+                in_array($statusRaw, ['waiting_approval', 'hold', 'konfirmasi'], true)                 => 'waiting_approval',
+                in_array($statusRaw, ['processing', 'in_progress', 'working', 'proses', 'dikerjakan'], true) => 'in_progress',
+                default                                                                                => 'pending',
+            };
+            $statusText = match (true) {
+                !$item                        => 'STANDBY',
+                $group === 'waiting_approval' => 'HOLD PART',
+                $group === 'in_progress'      => ($prefix === 'PIT' ? 'ON BAY' : 'WASHING'),
+                default                       => 'MENUNGGU',
+            };
+            $roda = (int) ($item?->vehicle?->jumlah_roda ?? 4);
 
             $slots[] = [
-                'slot'           => sprintf('%s 0%d', $prefix, $i + 1),
+                'slot'           => sprintf('%s %02d', $prefix, $i + 1),
                 'active'         => (bool) $item,
-                'booking_id'     => $item->id ?? null,
+                'booking_id'     => $item?->id,
                 'spk_code'       => $item ? ($item->booking_code ?? ('SPK-' . str_pad((string) $item->id, 4, '0', STR_PAD_LEFT))) : null,
-                'plate'          => $item->vehicle->plate_number ?? ($prefix === 'PIT' ? 'BAY TERSEDIA' : 'JALUR TERSEDIA'),
-                'unit'           => $item->vehicle->vehicle_name ?? ($prefix === 'PIT' ? 'Siap Menerima Unit Servis' : 'Siap Cuci Kendaraan'),
+                'plate'          => $item?->vehicle?->plate_number ?? ($prefix === 'PIT' ? 'BAY TERSEDIA' : 'JALUR TERSEDIA'),
+                'unit'           => $item?->vehicle?->vehicle_name ?? ($prefix === 'PIT' ? 'Siap Menerima Unit Servis' : 'Siap Cuci Kendaraan'),
                 'wheel'          => $roda === 2 ? 'R2' : 'R4',
-                'customer'       => $item->user->name ?? '-',
-                'layanan'        => $item->booking_type ?? '-',
-                'complaint'      => $item->complaint ?? '',
-                'mechanic_notes' => $item->mechanic_notes ?? ($item->notes ?? ($item->catatan_mekanik ?? '')),
-                'total_price'    => (int) ($item->total_price ?? 0),
+                'customer'       => $item?->user?->name ?? '-',
+                'layanan'        => $item?->booking_type ?? '-',
+                'complaint'      => $item?->complaint ?? '',
+                'mechanic_notes' => '',
+                'total_price'    => (int) ($item?->total_price ?? 0),
                 'status_group'   => $group,
-                'status'         => $item
-                    ? ($group === 'waiting_approval' ? 'HOLD PART' : ($prefix === 'PIT' ? 'ON BAY' : 'WASHING'))
-                    : 'STANDBY',
+                'status'         => $statusText,
                 'durasi'         => $item && $item->updated_at
                     ? Carbon::parse($item->updated_at)->timezone(self::TZ)->diffForHumans(['parts' => 2, 'short' => true])
                     : '-',
@@ -344,12 +358,9 @@ class WorkshopMonitoringService
             default            => 'Menunggu',
         };
 
-        $typeLower = strtolower((string) ($b->booking_type ?? 'servis'));
-        $bayTarget = (str_contains($typeLower, 'cuci') && !str_contains($typeLower, 'kombo') && !str_contains($typeLower, 'combo'))
-            ? 'WASH'
-            : 'PIT';
+        $bayTarget = $b->isWashOnly() ? 'WASH' : 'PIT';
 
-        $rawPhone = (string) ($b->user->phone ?? $b->user->phone_number ?? '-');
+        $rawPhone = (string) ($b->user?->phone ?? '-');
         $waDigits = preg_replace('/[^0-9]/', '', $rawPhone);
         if (str_starts_with($waDigits, '0')) {
             $waDigits = '62' . substr($waDigits, 1);
@@ -357,24 +368,24 @@ class WorkshopMonitoringService
             $waDigits = '62' . $waDigits;
         }
 
-        $roda      = (int) ($b->vehicle->jumlah_roda ?? 4);
+        $roda      = (int) ($b->vehicle?->jumlah_roda ?? 4);
         $wheelCode = $roda === 2 ? 'R2' : 'R4';
 
         return [
             'id'             => $b->id,
             'spk_code'       => $b->booking_code ?? ('SPK-' . str_pad((string) $b->id, 4, '0', STR_PAD_LEFT)),
-            'waktu_masuk'    => optional($b->created_at)->timezone(self::TZ)->format('H:i') . ' WIB',
+            'waktu_masuk'    => $b->created_at ? $b->created_at->timezone(self::TZ)->format('H:i') . ' WIB' : '-',
             'durasi'         => $b->created_at ? $b->created_at->timezone(self::TZ)->diffForHumans(['parts' => 2, 'short' => true]) : '-',
-            'customer'       => $b->user->name ?? 'Pelanggan Walk-In',
+            'customer'       => $b->user?->name ?? 'Pelanggan Walk-In',
             'phone'          => $rawPhone,
             'wa_url'         => strlen($waDigits) >= 9 ? 'https://wa.me/' . $waDigits : '',
-            'plate'          => $b->vehicle->plate_number ?? '-',
-            'vehicle_name'   => $b->vehicle->vehicle_name ?? '-',
+            'plate'          => $b->vehicle?->plate_number ?? '-',
+            'vehicle_name'   => $b->vehicle?->vehicle_name ?? '-',
             'vehicle_type'   => $wheelCode,
             'layanan'        => $b->booking_type ?? 'Servis',
             'bay_target'     => $bayTarget,
             'complaint'      => $b->complaint ?? '',
-            'mechanic_notes' => $b->mechanic_notes ?? ($b->notes ?? ($b->catatan_mekanik ?? '')),
+            'mechanic_notes' => '',
             'total_price'    => (int) ($b->total_price ?? 0),
             'status_raw'     => $statusRaw,
             'status_group'   => $group,
@@ -384,5 +395,11 @@ class WorkshopMonitoringService
             'spk_edit_url'   => route('superadmin.monitoring.booking.spk_update', $b->id),
             'spk_print_url'  => route('superadmin.monitoring.booking.spk_print', $b->id),
         ];
+    }
+
+    private static function sanitizeTimeString(string $value, string $fallback): string
+    {
+        $clean = substr(trim($value), 0, 5);
+        return preg_match('/^\d{2}:\d{2}$/', $clean) ? $clean : $fallback;
     }
 }

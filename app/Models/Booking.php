@@ -7,6 +7,7 @@ use App\Services\DailyQuotaService;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Schema;
 
@@ -18,10 +19,35 @@ class Booking extends Model
 
     private static bool $hasCheckedExpiryThisRequest = false;
 
-    protected $guarded = ['id'];
+    protected $fillable = [
+        'booking_code',
+        'queue_number',
+        'booking_type',
+        'booking_source',
+        'user_id',
+        'kendaraan_id',
+        'layanan_id',
+        'kuota_harian_id',
+        'booking_date',
+        'booking_time',
+        'complaint',
+        'status',
+        'subtotal_services',
+        'tax_rate',
+        'tax_amount',
+        'total_price',
+        'payment_method',
+        'amount_received',
+    ];
 
     protected $casts = [
-        'booking_date' => 'date',
+        'booking_date'      => 'date',
+        'kuota_harian_id'   => 'integer',
+        'subtotal_services' => 'integer',
+        'tax_rate'          => 'integer',
+        'tax_amount'        => 'integer',
+        'total_price'       => 'integer',
+        'amount_received'   => 'integer',
     ];
 
     public function user()
@@ -42,6 +68,11 @@ class Booking extends Model
     public function layanan()
     {
         return $this->belongsTo(Layanan::class, 'layanan_id');
+    }
+
+    public function kuotaHarian(): BelongsTo
+    {
+        return $this->belongsTo(KuotaHarian::class, 'kuota_harian_id');
     }
 
     public function transaksi()
@@ -193,7 +224,7 @@ class Booking extends Model
 
     public function getEticketUrlAttribute(): string
     {
-        $code = trim((string) ($this->booking_code ?? $this->kode_booking ?? ''));
+        $code = trim((string) ($this->booking_code ?? ''));
         if ($code === '') {
             return url('/customer/dashboard');
         }
@@ -205,10 +236,6 @@ class Booking extends Model
         return route('customer.booking.sukses', $code);
     }
 
-    /**
-     * Menandai tiket yang belum check-in menjadi 'expired' sesuai jam tutup dinamis SuperAdmin,
-     * serta mengembalikan slot kuota harian pada tanggal yang terdampak secara akurat.
-     */
     public static function expireOverdueBookings(bool $force = false): int
     {
         if (self::$hasCheckedExpiryThisRequest && !$force) {
@@ -229,13 +256,12 @@ class Booking extends Model
                 $closeTime   = (string) ($wsCfg['jam_tutup'] ?? self::WORKSHOP_CLOSE_TIME);
                 $isForceOpen = (($wsCfg['mode_operasi'] ?? 'auto') === 'force_open');
             } catch (\Throwable $e) {
-                // Gunakan konstanta default jika konfigurasi belum siap
             }
         }
 
         $candidates = self::query()
-            ->select(['id', 'booking_date', 'booking_time', 'booking_type', 'status'])
-            ->whereIn('status', ['pending', 'confirmed', 'PENDING', 'CONFIRMED', 'menunggu', 'menunggu_konfirmasi'])
+            ->select(['id', 'booking_code', 'booking_source', 'booking_date', 'booking_time', 'booking_type', 'status'])
+            ->whereIn('status', ['pending', 'confirmed', 'menunggu', 'menunggu_konfirmasi'])
             ->where('booking_date', '<=', $todayStr)
             ->get();
 
@@ -252,11 +278,13 @@ class Booking extends Model
             }
 
             $bookingDateStr = Carbon::parse($booking->booking_date, self::TZ)->toDateString();
+            $statusLower    = strtolower((string) $booking->status);
+            $isWalkInTicket = str_starts_with((string) ($booking->booking_code ?? ''), 'WLK-');
             $isOverdue      = false;
 
             if ($bookingDateStr < $todayStr) {
                 $isOverdue = true;
-            } elseif ($bookingDateStr === $todayStr) {
+            } elseif ($bookingDateStr === $todayStr && !$isWalkInTicket && $statusLower !== 'confirmed') {
                 if (!$isForceOpen && $nowTime >= $closeTime) {
                     $isOverdue = true;
                 } elseif (self::LATE_GRACE_MINUTES > 0 && !empty($booking->booking_time)) {
@@ -268,7 +296,6 @@ class Booking extends Model
                             $isOverdue = true;
                         }
                     } catch (\Throwable $e) {
-                        // Abaikan jika format jam non-standar
                     }
                 }
             }
@@ -291,6 +318,7 @@ class Booking extends Model
         if ($updated > 0 && class_exists(DailyQuotaService::class)) {
             foreach ($affectedDates as $dateStr) {
                 Cache::forget("daily_quota_{$dateStr}");
+                Cache::forget("quota_date_{$dateStr}");
                 if (method_exists(DailyQuotaService::class, 'recalculateDate')) {
                     DailyQuotaService::recalculateDate($dateStr);
                 } elseif (method_exists(DailyQuotaService::class, 'getQuotaForDate')) {
@@ -319,18 +347,10 @@ class Booking extends Model
 
         if ($layanan) {
             $namaLayanan = $layanan->nama_layanan
-                ?? $layanan->name
-                ?? $layanan->service_name
                 ?? ('Paket ' . ucfirst($this->booking_type ?? 'Layanan'));
 
-            $hargaLayanan = (int) (
-                $layanan->harga
-                ?? $layanan->price
-                ?? $layanan->min_price
-                ?? $existingPrice
-            );
-
-            $itemType = $this->isWashOnly() ? 'wash' : 'service';
+            $hargaLayanan = (int) ($layanan->harga ?? $existingPrice);
+            $itemType     = $this->isWashOnly() ? 'wash' : 'service';
 
             BookingItem::create([
                 'booking_id'      => $this->id,

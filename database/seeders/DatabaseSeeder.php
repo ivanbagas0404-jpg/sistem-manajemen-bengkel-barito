@@ -8,59 +8,84 @@ use Carbon\Carbon;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use RuntimeException;
 
 class DatabaseSeeder extends Seeder
 {
     public function run(): void
     {
-        // 1. Akun Super Admin / Owner (Full Access)
+        $isLocal = app()->environment('local', 'testing');
+
+        $superAdminPass = env('SEED_SUPERADMIN_PASSWORD', $isLocal ? 'password' : null);
+        $kasirPass      = env('SEED_KASIR_PASSWORD', $isLocal ? 'password' : null);
+        $customerPass   = env('SEED_CUSTOMER_PASSWORD', $isLocal ? 'password' : null);
+
+        if (!$superAdminPass || !$kasirPass || !$customerPass) {
+            throw new RuntimeException('Set SEED_SUPERADMIN_PASSWORD, SEED_KASIR_PASSWORD, dan SEED_CUSTOMER_PASSWORD di .env sebelum seeding di non-local.');
+        }
+
         User::updateOrCreate(
             ['email' => 'superadmin@autobarito.com'],
             [
                 'name'     => 'Super Admin Barito',
-                'phone'    => '082110744982',
+                'phone'    => env('SEED_ADMIN_PHONE', '082110744982'),
                 'role'     => 'superadmin',
-                'password' => Hash::make('password'),
+                'password' => Hash::make($superAdminPass),
             ]
         );
 
-        // 2. Akun Kasir POS
         User::updateOrCreate(
             ['email' => 'kasir@autobarito.com'],
             [
                 'name'     => 'Kasir Utama Barito',
-                'phone'    => '082110744982',
+                'phone'    => env('SEED_KASIR_PHONE', '082110744982'),
                 'role'     => 'kasir',
-                'password' => Hash::make('password'),
+                'password' => Hash::make($kasirPass),
             ]
         );
 
-        // 3. Akun Customer / Pelanggan
         User::updateOrCreate(
             ['email' => 'customer@autobarito.com'],
             [
                 'name'     => 'Customer Garage',
-                'phone'    => '082110744982',
+                'phone'    => env('SEED_CUSTOMER_PHONE', '082110744982'),
                 'role'     => 'customer',
-                'password' => Hash::make('password'),
+                'password' => Hash::make($customerPass),
             ]
         );
 
-        // 4. Kuota Harian Default untuk Hari Ini (agar KPI Kuota Servis langsung terbaca)
         if (class_exists(KuotaHarian::class) && Schema::hasTable('kuota_harians')) {
             KuotaHarian::firstOrCreate(
-                ['tanggal' => Carbon::today()->toDateString()],
+                ['tanggal' => null],
                 [
-                    'kuota_servis'    => 10,
-                    'terpakai_servis' => 0,
-                    'kuota_cuci'      => 25,
-                    'terpakai_cuci'   => 0,
-                    'is_open'         => true,
+                    'kuota_servis'       => 10,
+                    'terpakai_servis'    => 0,
+                    'kuota_kombo'        => 5,
+                    'terpakai_kombo'     => 0,
+                    'kuota_cuci'         => 0,
+                    'terpakai_cuci'      => 0,
+                    'is_open'            => true,
+                    'auto_lock_on_zero'  => true,
+                    'status_operasional' => 'buka',
+                ]
+            );
+
+            KuotaHarian::firstOrCreate(
+                ['tanggal' => Carbon::today('Asia/Jakarta')->toDateString()],
+                [
+                    'kuota_servis'       => 10,
+                    'terpakai_servis'    => 0,
+                    'kuota_kombo'        => 5,
+                    'terpakai_kombo'     => 0,
+                    'kuota_cuci'         => 0,
+                    'terpakai_cuci'      => 0,
+                    'is_open'            => true,
+                    'auto_lock_on_zero'  => true,
+                    'status_operasional' => 'buka',
                 ]
             );
         }
 
-        // Jalankan LayananSeeder jika tabel layanans masih kosong
         if (class_exists(LayananSeeder::class) && Schema::hasTable('layanans')) {
             $this->call(LayananSeeder::class);
         }

@@ -15,7 +15,6 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 
 class MonitoringController extends Controller
@@ -253,27 +252,24 @@ class MonitoringController extends Controller
         Storage::disk('local')->put('workshop_hours.json', json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
         Cache::forget('workshop_hours_config_v1');
 
-        $hasWeeklyCol = Cache::rememberForever('kuota_has_weekly_closed_v1', function () {
-            return Schema::hasTable('kuota_harians') && Schema::hasColumn('kuota_harians', 'weekly_closed_days');
-        });
-
-        if ($hasWeeklyCol) {
-            $closedDaysZeroBased = [];
-            foreach ([1, 2, 3, 4, 5, 6, 7] as $isoDay) {
-                if (!in_array($isoDay, $payload['hari_buka'], true)) {
-                    $closedDaysZeroBased[] = ($isoDay === 7) ? 0 : $isoDay;
-                }
-            }
-            $globalRow = DB::table('kuota_harians')->whereNull('tanggal')->first();
-            if ($globalRow) {
-                DB::table('kuota_harians')
-                    ->where('id', $globalRow->id)
-                    ->update([
-                        'weekly_closed_days' => !empty($closedDaysZeroBased) ? implode(',', $closedDaysZeroBased) : null,
-                        'updated_at'         => now('Asia/Jakarta'),
-                    ]);
+        $closedDaysZeroBased = [];
+        foreach ([1, 2, 3, 4, 5, 6, 7] as $isoDay) {
+            if (!in_array($isoDay, $payload['hari_buka'], true)) {
+                $closedDaysZeroBased[] = ($isoDay === 7) ? 0 : $isoDay;
             }
         }
+
+        $globalRow = DB::table('kuota_harians')->whereNull('tanggal')->orderBy('id')->first();
+        if ($globalRow) {
+            DB::table('kuota_harians')
+                ->where('id', $globalRow->id)
+                ->update([
+                    'weekly_closed_days' => !empty($closedDaysZeroBased) ? implode(',', $closedDaysZeroBased) : null,
+                    'updated_at'         => now(),
+                ]);
+        }
+
+        DailyQuotaService::flushRequestMemo();
 
         $eval       = self::evaluateOperatingStatus();
         $slotsCount = count(self::generateDynamicTimeSlots(false, $payload));
@@ -409,45 +405,57 @@ class MonitoringController extends Controller
             'alasan_override.required' => 'Alasan intervensi status wajib diisi untuk jejak audit.',
         ]);
 
-        $plate = DB::transaction(function () use ($booking, $request) {
-            $bookingModel = Booking::with('vehicle')->where('id', $booking)->lockForUpdate()->firstOrFail();
-            $oldStatus    = (string) $bookingModel->status;
-            $newStatus    = (string) $request->status;
+        try {
+            $plate = DB::transaction(function () use ($booking, $request) {
+                $bookingModel = Booking::with(['vehicle', 'transaksi'])->where('id', $booking)->lockForUpdate()->firstOrFail();
+                $oldStatus    = (string) $bookingModel->status;
+                $newStatus    = (string) $request->status;
 
-            $bookingModel->status = $newStatus;
-            $bookingModel->save();
-
-            $closedSet   = ['cancelled', 'batal', 'dibatalkan', 'expired', 'hangus'];
-            $wasInactive = in_array(strtolower($oldStatus), $closedSet, true);
-            $nowInactive = in_array(strtolower($newStatus), $closedSet, true);
-
-            if ($wasInactive !== $nowInactive) {
-                $targetDate = $bookingModel->booking_date
-                    ? Carbon::parse($bookingModel->booking_date, 'Asia/Jakarta')->toDateString()
-                    : now('Asia/Jakarta')->toDateString();
-
-                Cache::forget("daily_quota_{$targetDate}");
-                if (method_exists(DailyQuotaService::class, 'recalculateDate')) {
-                    DailyQuotaService::recalculateDate($targetDate);
-                } elseif (method_exists(DailyQuotaService::class, 'getQuotaForDate')) {
-                    DailyQuotaService::getQuotaForDate($targetDate);
+                if (
+                    in_array(strtolower($newStatus), ['cancelled', 'batal', 'dibatalkan'], true)
+                    && $bookingModel->transaksi
+                    && $bookingModel->transaksi->isEnforcedLocked()
+                ) {
+                    throw new \RuntimeException('SPK ini memiliki transaksi LUNAS & LOCKED. Buka kunci dan sesuaikan transaksi di Modul Transaksi terlebih dahulu sebelum membatalkan.');
                 }
+
+                $bookingModel->status = $newStatus;
+                $bookingModel->save();
+
+                $closedSet   = ['cancelled', 'batal', 'dibatalkan', 'expired', 'hangus'];
+                $wasInactive = in_array(strtolower($oldStatus), $closedSet, true);
+                $nowInactive = in_array(strtolower($newStatus), $closedSet, true);
+
+                if ($wasInactive !== $nowInactive) {
+                    $targetDate = $bookingModel->booking_date
+                        ? Carbon::parse($bookingModel->booking_date, 'Asia/Jakarta')->toDateString()
+                        : Carbon::now('Asia/Jakarta')->toDateString();
+
+                    Cache::forget("daily_quota_{$targetDate}");
+                    Cache::forget("quota_date_{$targetDate}");
+                    DailyQuotaService::recalculateDate($targetDate);
+                }
+
+                $unitPlate = $bookingModel->vehicle->plate_number ?? ('UNIT #' . $bookingModel->id);
+
+                $this->recordAuditLog(
+                    'OVERRIDE_SPK_STATUS',
+                    "Owner mengubah status SPK {$unitPlate} dari [{$oldStatus}] menjadi [{$newStatus}]. Alasan: {$request->alasan_override}",
+                    'Booking',
+                    (int) $bookingModel->id,
+                    $bookingModel->booking_code ?? $unitPlate,
+                    ['status' => $oldStatus],
+                    ['status' => $newStatus]
+                );
+
+                return $unitPlate;
+            });
+        } catch (\RuntimeException $e) {
+            if ($request->wantsJson()) {
+                return response()->json(['status' => 'error', 'message' => $e->getMessage()], 422);
             }
-
-            $unitPlate = $bookingModel->vehicle->plate_number ?? ('UNIT #' . $bookingModel->id);
-
-            $this->recordAuditLog(
-                'OVERRIDE_SPK_STATUS',
-                "Owner mengubah status SPK {$unitPlate} dari [{$oldStatus}] menjadi [{$newStatus}]. Alasan: {$request->alasan_override}",
-                'Booking',
-                (int) $bookingModel->id,
-                $bookingModel->booking_code ?? $unitPlate,
-                ['status' => $oldStatus],
-                ['status' => $newStatus]
-            );
-
-            return $unitPlate;
-        });
+            return back()->with('error', $e->getMessage());
+        }
 
         $msg = "Status SPK kendaraan {$plate} diperbarui ke " . strtoupper($request->status) . ".";
         if ($request->wantsJson()) {
@@ -459,44 +467,47 @@ class MonitoringController extends Controller
     public function updateSpk(Request $request, int|string $booking)
     {
         $request->validate([
-            'booking_type'    => 'required|string|max:100',
+            'booking_type'    => 'required|in:Servis,Cuci,Combo,Kombo',
             'complaint'       => 'nullable|string|max:1000',
             'mechanic_notes'  => 'nullable|string|max:1000',
             'total_price'     => 'nullable|numeric|min:0',
             'alasan_edit_spk' => 'required|string|max:300',
         ]);
 
-        $noteCol = Cache::rememberForever('bookings_mechanic_note_col_v1', function () {
-            foreach (['mechanic_notes', 'notes', 'catatan_mekanik'] as $col) {
-                if (Schema::hasColumn('bookings', $col)) {
-                    return $col;
-                }
-            }
-            return null;
-        });
-
         try {
-            $plate = DB::transaction(function () use ($booking, $request, $noteCol) {
+            $plate = DB::transaction(function () use ($booking, $request) {
                 $bookingModel = Booking::with(['vehicle', 'items', 'transaksi'])->where('id', $booking)->lockForUpdate()->firstOrFail();
 
                 if ($request->filled('total_price') && $bookingModel->transaksi && $bookingModel->transaksi->isEnforcedLocked()) {
                     throw new \RuntimeException('Transaksi untuk SPK ini sudah berstatus LUNAS & LOCKED. Buka kunci di Modul Transaksi terlebih dahulu sebelum mengubah nominal.');
                 }
 
-                $oldData = [
+                $normalizedType = $request->booking_type === 'Kombo' ? 'Combo' : $request->booking_type;
+                $oldData        = [
                     'booking_type' => $bookingModel->booking_type,
                     'total_price'  => (int) ($bookingModel->total_price ?? 0),
                 ];
 
-                $bookingModel->booking_type = $request->booking_type;
+                $typeChanged = strcasecmp((string) $bookingModel->booking_type, $normalizedType) !== 0;
+
+                $bookingModel->booking_type = $normalizedType;
                 $bookingModel->complaint    = $request->complaint;
 
                 if ($request->filled('total_price')) {
-                    $newTotal  = max(0, (int) $request->total_price);
-                    $taxAmount = (int) ($bookingModel->tax_amount ?? 0);
-                    $newSub    = max(0, $newTotal - $taxAmount);
+                    $newTotal    = max(0, (int) $request->total_price);
+                    $taxRate     = (float) ($bookingModel->tax_rate ?? 0);
+                    $existingTax = (int) ($bookingModel->tax_amount ?? 0);
+
+                    if ($existingTax > 0 && $taxRate > 0) {
+                        $newSub    = (int) round($newTotal / (1 + ($taxRate / 100)));
+                        $taxAmount = $newTotal - $newSub;
+                    } else {
+                        $newSub    = $newTotal;
+                        $taxAmount = 0;
+                    }
 
                     $bookingModel->subtotal_services = $newSub;
+                    $bookingModel->tax_amount        = $taxAmount;
                     $bookingModel->total_price       = $newTotal;
 
                     $approvedItems = $bookingModel->items->where('approval_status', 'approved');
@@ -508,21 +519,25 @@ class MonitoringController extends Controller
                         BookingItem::create([
                             'booking_id'      => $bookingModel->id,
                             'layanan_id'      => $bookingModel->layanan_id,
-                            'item_name'       => 'Paket ' . ucfirst((string) $request->booking_type),
-                            'item_type'       => str_contains(strtolower((string) $request->booking_type), 'cuci') && !str_contains(strtolower((string) $request->booking_type), 'kombo') && !str_contains(strtolower((string) $request->booking_type), 'combo') ? 'wash' : 'service',
+                            'item_name'       => 'Paket ' . ucfirst($normalizedType),
+                            'item_type'       => $normalizedType === 'Cuci' ? 'wash' : 'service',
                             'agreed_price'    => $newSub,
                             'mechanic_note'   => '[OVERRIDE_OWNER] Disesuaikan oleh SuperAdmin',
                             'approval_status' => 'approved',
-                            'responded_at'    => now('Asia/Jakarta'),
+                            'responded_at'    => now(),
                         ]);
                     }
                 }
 
-                if ($noteCol !== null) {
-                    $bookingModel->{$noteCol} = $request->mechanic_notes;
+                $bookingModel->save();
+
+                if ($typeChanged && $bookingModel->booking_date) {
+                    $targetDate = Carbon::parse($bookingModel->booking_date, 'Asia/Jakarta')->toDateString();
+                    Cache::forget("daily_quota_{$targetDate}");
+                    Cache::forget("quota_date_{$targetDate}");
+                    DailyQuotaService::recalculateDate($targetDate);
                 }
 
-                $bookingModel->save();
                 $unitPlate = $bookingModel->vehicle->plate_number ?? ('UNIT #' . $bookingModel->id);
 
                 $this->recordAuditLog(
@@ -545,6 +560,10 @@ class MonitoringController extends Controller
         }
 
         $msg = "Isi SPK {$plate} berhasil diperbarui.";
+        if ($request->filled('mechanic_notes')) {
+            $msg .= ' Catatan: kolom mechanic_notes belum tersedia di tabel bookings sehingga catatan mekanik tidak disimpan.';
+        }
+
         if ($request->wantsJson()) {
             return response()->json(['status' => 'ok', 'message' => $msg]);
         }
